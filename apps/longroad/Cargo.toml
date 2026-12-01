@@ -1,0 +1,36 @@
+[package]
+name = "longroad"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+longroad-core.workspace = true
+longroad-pe.workspace = true
+longroad-loader.workspace = true
+longroad-hle.workspace = true
+longroad-shader = { workspace = true, features = ["host"] }
+longroad-game.workspace = true
+longroad-formats.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+
+[features]
+mimalloc = ["longroad-hle/mimalloc"]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "longroad-core/diagnostics",
+    "longroad-hle/diagnostics",
+    "longroad-loader/diagnostics",
+    "longroad-shader/diagnostics",
+]
+
+[lints]
+workspace = true
