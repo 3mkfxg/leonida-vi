@@ -2074,3 +2074,63 @@ fn cached_gta6_single_wave_lds_shaders_validate_and_build_psos() {
     lower::TEST_HW_RT.set(prev_hw);
     assert_eq!(found.len(), targets.len(), "expected all 4 single-wave LDS GTA 6 shaders");
 }
+
+/// Lane t goes round a per-lane loop (t >> 4) + 1 times, writing its sum to LDS and adding
+/// that of lane t ^ 63 (in the other host wave of its console wave); then it adds lane 63's
+/// sum. (readmet3xt-lab/foxhound's `lds_loop`, with nothing between the loop and the end.)
+fn lds_loop_fox(threads: u32) -> NativeProgram {
+    let words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0: this lane's LDS dword
+        0x3A06_00BF, // v_xor_b32 v3, 63, v0
+        0x3406_0682, // v_lshlrev_b32 v3, 2, v3: the partner lane's (other half, same wave)
+        0x4A04_0000, // v_add_nc_u32 v2, s0, v0: the sum starts at s0 + t
+        0x2C0E_0084, // v_lshrrev_b32 v7, 4, v0
+        0x4A0E_0E81, // v_add_nc_u32 v7, 1, v7: rounds (t >> 4) + 1
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        0xD834_0000,
+        0x0000_0201, // loop: ds_write_b32 v1, v2
+        0xD8D8_0000,
+        0x0400_0003, // ds_read_b32 v4, v3
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x4A04_0902, // v_add_nc_u32 v2, v2, v4
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+        0x7DA8_0B07, // v_cmpx_gt_u32 exec, v7, v5: the lanes with rounds left
+        0xBF89_FFF7, // s_cbranch_execnz loop
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+        0xD760_0007,
+        0x0001_7F02, // v_readlane_b32 s7, v2, 63
+        0x4A04_0407, // v_add_nc_u32 v2, s7, v2
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+    ];
+    let mut native = native_of(&words, true, threads);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    native
+}
+
+/// The water fix ported from readmet3xt-lab/foxhound 0.2.0-pre.3 (`LONGROAD_LOOPS_WAVE`): the
+/// per-lane branch that closes a loop is found, and `structure_wide_host` takes it per host
+/// wave (in `wide` for the structuring, and named in `host_wide` for the lowering).
+#[test]
+fn a_loops_closing_branch_is_taken_by_each_host_wave_together() {
+    let native = lds_loop_fox(64);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    assert!(st.host_wide.is_empty());
+    let loops = lower::loop_branches(&p, &st);
+    assert_eq!(loops.len(), 1, "the loop's s_cbranch_execnz");
+    let back = (0..p.blocks.len())
+        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz"))
+        .expect("the back edge");
+    assert!(loops.contains(&back));
+    let host = structure::structure_wide_host(&p, &HashSet::new(), &loops).expect("structure_wide_host");
+    assert_eq!(host.host_wide, loops);
+    assert!(loops.iter().all(|b| host.wide.contains(b)));
+    // already wave-wide: not a host-wave branch, and not found again
+    let wide = structure::structure_wide_host(&p, &loops, &loops).expect("structure_wide_host");
+    assert!(wide.host_wide.is_empty());
+    assert!(lower::loop_branches(&p, &wide).is_empty());
+}

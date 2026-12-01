@@ -855,7 +855,8 @@ impl Player {
                                 .zip(b)
                                 .enumerate()
                                 .filter(|(_, (a, b))| a != b)
-                                .take(40)
+                                // (`LONGROAD_REPLAY_WATCH_MAX=<n>`: more than the first 40)
+                                .take(std::env::var("LONGROAD_REPLAY_WATCH_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(40))
                                 .map(|(w, (a, b))| format!("+{:#x}: {a:x} -> {b:x}", w * 4))
                                 .collect();
                             if !changed.is_empty() {

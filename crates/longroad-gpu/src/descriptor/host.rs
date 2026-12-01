@@ -739,11 +739,17 @@ impl Spans {
         let rule = self.rule;
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
-                .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
-                .collect(),
+            Rule::Start => {
+                // Only spans whose own head (`min(HEAD, len)`) actually overlaps
+                // this span's head clash: small linear textures (e.g. 256-byte 1D
+                // tint palettes) are packed 256 bytes apart with zero overlap.
+                let head_end = end.min(start.saturating_add(HEAD));
+                self.by_start
+                    .range(start.saturating_sub(HEAD - 1)..head_end)
+                    .filter(|&(&at, &(old_end, _))| old_end.min(at.saturating_add(HEAD)) > start)
+                    .map(|(&at, _)| at)
+                    .collect()
+            }
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
         let mut stale = Vec::new();
@@ -800,7 +806,10 @@ impl Spans {
     /// The first span that starts inside `[start, end)` past the first
     /// [`HEAD`] bytes of it.
     fn next_start(&self, start: u64, end: u64) -> Option<u64> {
-        self.by_start.range(start.saturating_add(HEAD)..end).next().map(|(at, _)| *at)
+        let from = start.saturating_add(HEAD);
+        (from < end)
+            .then(|| self.by_start.range(from..end).next().map(|(&at, _)| at))
+            .flatten()
     }
 
     /// The slots that hold a view of the texture at `start`.
@@ -1638,12 +1647,45 @@ pub(crate) fn device_removed() -> Option<String> {
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Bytes per element and typed integer format bits of a buffer view, decoded
-/// in a single pass over the view descriptor; `(None, 0)` if not a buffer view.
-fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
+/// Integer format flags (`VIEW_INTEGER` / `VIEW_SIGNED`) for a host DXGI format.
+fn integer_format_kind(format: u32) -> u32 {
     use longroad_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    match format {
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    }
+}
+
+/// Host DXGI format of a non-buffer texture view, if known.
+fn texture_view_format(view: &View) -> Option<u32> {
+    const BUFFER: u32 = 1;
+    let (resource, explicit) = match view {
+        View::Shader(r, desc) if desc.is_none_or(|d| d[1] != BUFFER) => (*r, desc.map_or(0, |d| d[0])),
+        View::Unordered(r, _, desc) if desc.is_none_or(|d| d[1] != BUFFER) => {
+            (*r, desc.map_or(0, |d| d[0]))
+        }
+        View::Placed(_, resource, desc) if resource[0] != BUFFER => {
+            let fmt = if desc[0] != 0 { desc[0] } else { resource[8] };
+            return (fmt != 0).then(|| crate::resource::pc_format(fmt));
+        }
+        _ => return None,
+    };
+    if explicit != 0 {
+        return Some(crate::resource::pc_format(explicit));
+    }
+    let tex = crate::resource::host_resource(resource as crate::object::This)?;
+    // SAFETY: live host resource.
+    let fmt = unsafe { tex.GetDesc().Format.0 as u32 };
+    (fmt != 0).then_some(fmt)
+}
+
+/// Bytes per element (buffers only) and typed integer format bits (buffers and
+/// textures) of a view, decoded in a single pass; `(None, 0)` if neither applies.
+fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
     let Some((stride, raw, format)) = view_elements(view) else {
-        return (None, 0);
+        let kind = texture_view_format(view).map_or(0, integer_format_kind);
+        return (None, kind);
     };
     let bytes = if stride > 0 {
         stride
@@ -1653,11 +1695,7 @@ fn view_stride_and_kind(view: &View) -> (Option<u32>, u32) {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
     };
     let kind = if stride == 0 && !raw {
-        match format {
-            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
-            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
-            _ => 0,
-        }
+        integer_format_kind(format)
     } else {
         0
     };
@@ -1982,9 +2020,22 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
             .unwrap_or(DYNAMIC << 2)
     });
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        return capped_dynamic(null);
     }
     null.saturating_sub(count).min(most).max(DYNAMIC)
+}
+
+/// [`dynamic_slots`] on a host heap capped at [`PORTABLE_VIEWS`] (NVIDIA): 393,216
+/// (`LONGROAD_DYNAMIC_SLOTS` in its place, at least [`DYNAMIC`], at most half the heap),
+/// leaving the title 606,783 slots. [`DYNAMIC`] ran out in play on an RTX 4070 SUPER
+/// ("no free dynamic descriptor slots", minutes before missing and black ground patches were
+/// seen) and in our own ev-2 run; Longroad d7c2d8a7 (trustno1-coder) measured up to
+/// 1,900 draws dropped in five seconds with 262,144 and none with 393,216 on a recorded walk,
+/// no title slot past 475,711 asked for. (Port of foxhound 16605151, readmet3xt-lab.)
+fn capped_dynamic(null: u32) -> u32 {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("LONGROAD_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse().ok()));
+    (asked.unwrap_or(DYNAMIC + (DYNAMIC >> 1)).clamp(DYNAMIC, (null / 2).max(DYNAMIC)) & !1).min(null)
 }
 
 impl HostHeap {
@@ -2309,8 +2360,11 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if times.is_power_of_two() {
+                tracing::warn!(n, times, dynamic = end, "no free dynamic descriptor slots: a table is not made");
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -5263,17 +5317,18 @@ fn make_twinned(
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let mut desc = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            desc.Filter = crate::sampler::filter_for_host(desc.Filter, host.aniso_point_mip_supported);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::sampler::console(words, host.aniso_point_mip_supported);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
@@ -6129,6 +6184,41 @@ mod tests {
         assert_eq!(view_stride(&uav(12, 0, 0)), Some(8));
     }
 
+    /// Texture views of integer formats (e.g. R32_UINT RGB9E5/bitmask UAVs,
+    /// R16_UINT/R8_UINT depth-stencil twins) are marked in `SLOT_STRIDES`
+    /// without being treated as buffers (`view_stride == None`), while float
+    /// and normalized texture views stay unmarked (`0`) for `nan_guard`.
+    #[test]
+    fn integer_texture_views_are_marked_in_the_table_of_strides() {
+        use longroad_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+        let tex_uav = |format| View::Unordered(0, 0, Some([format, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let tex_srv = |format| View::Shader(0, Some([format, 4, 5768, 0, 1, 0, 0, 0, 0, 0]));
+        let placed_tex = |res_fmt, view_fmt| {
+            let mut res = [0u32; 14];
+            res[0] = 3; // TEXTURE2D
+            res[8] = res_fmt;
+            let mut desc = [0u32; 16];
+            desc[0] = view_fmt;
+            desc[1] = 4; // TEXTURE2D
+            View::Placed(true, res, desc)
+        };
+        assert_eq!(view_stride(&tex_uav(42)), None, "texture UAV has no buffer stride");
+        assert_eq!(view_kind(&tex_uav(42)), VIEW_INTEGER, "R32_UINT");
+        assert_eq!(view_kind(&tex_uav(57)), VIEW_INTEGER, "R16_UINT");
+        assert_eq!(view_kind(&tex_uav(62)), VIEW_INTEGER, "R8_UINT");
+        assert_eq!(view_kind(&tex_uav(12)), VIEW_INTEGER, "R16G16B16A16_UINT");
+        assert_eq!(view_kind(&tex_uav(43)), VIEW_INTEGER | VIEW_SIGNED, "R32_SINT");
+        assert_eq!(view_kind(&tex_uav(26)), 0, "R11G11B10_FLOAT");
+        assert_eq!(view_kind(&tex_uav(10)), 0, "R16G16B16A16_FLOAT");
+        assert_eq!(view_kind(&tex_uav(41)), 0, "R32_FLOAT");
+        assert_eq!(view_kind(&tex_uav(28)), 0, "R8G8B8A8_UNORM");
+        assert_eq!(view_kind(&tex_uav(67)), 0, "R9G9B9E5_SHAREDEXP");
+        assert_eq!(view_kind(&tex_srv(42)), VIEW_INTEGER, "R32_UINT SRV");
+        assert_eq!(view_kind(&placed_tex(42, 0)), VIEW_INTEGER, "placed texture inherits resource format");
+        assert_eq!(view_kind(&placed_tex(39, 42)), VIEW_INTEGER, "placed typeless viewed as R32_UINT");
+        assert_eq!(view_kind(&placed_tex(39, 41)), 0, "placed typeless viewed as R32_FLOAT");
+    }
+
     /// What may stand for a texture that is not there yet: one of its kind in
     /// another place or size; another one only if asked; nothing a shader
     /// cannot read in its place.
@@ -6528,6 +6618,40 @@ mod tests {
         // A draw makes a slot of the second texture: it is one of them.
         assert!(spans.note(9, b, b + 0x2c000, false).is_empty());
         assert_eq!(spans.by_slot.get(&9), Some(&b));
+    }
+
+    /// Small linear placed textures (such as 256-byte 1D tint palettes) are
+    /// packed closer than `HEAD` (4 KiB) with zero overlap: writing adjacent
+    /// ones must not mark their disjoint neighbours stale, while an overlapping
+    /// write at the same bytes still replaces the older span.
+    #[test]
+    fn packed_small_linear_textures_stay() {
+        let mut spans = Spans::default();
+        assert_eq!(spans.rule, Rule::Start);
+        let base = 0xd_1c75_f800u64;
+        for i in 0..16u64 {
+            let at = base + i * 256;
+            assert!(
+                spans.note(52_860 + i as u32, at, at + 256, true).is_empty(),
+                "adjacent 256-byte 1D texture {i} must not mark earlier neighbours stale"
+            );
+            assert_eq!(spans.next_start(at, at + 256), None);
+        }
+        // Writing in reverse order also leaves all 16 intact.
+        for i in (0..16u64).rev() {
+            let at = base + i * 256;
+            assert!(spans.note(60_000 + i as u32, at, at + 256, true).is_empty());
+        }
+        assert_eq!(spans.slots_in(base, base + 16 * 256).len(), 32);
+        // Replacing one 256-byte texture with a different length at the same
+        // start marks only that span's slots stale, leaving all neighbours.
+        let target = base + 2 * 256;
+        let mut stale = spans.note(70_000, target, target + 512, true);
+        stale.sort_unstable();
+        assert_eq!(stale, [52_862, 52_863, 60_002, 60_003]);
+        // Neighbours before and after remain live.
+        assert_eq!(spans.slots_at(base + 256).len(), 2);
+        assert_eq!(spans.slots_at(base + 4 * 256).len(), 2);
     }
 
     /// A texture written where another starts replaces it: at the same

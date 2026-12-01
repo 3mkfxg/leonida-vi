@@ -470,13 +470,16 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+mod water_light_writers;
+mod water_tile_append;
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -488,10 +491,22 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    // The water's tile lists, a slot per lane on hosts of 32-lane waves ([`water_tile_append`]).
+    if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
+        if water_tile_append::on() {
+            water_tile_append::rewrite(&mut native)?;
+        }
+        if water_tile_append::local_plain() {
+            water_tile_append::local_to_plain(&mut native)?;
+        }
+    }
+    if lower::host_max_wave() == 32 && water_light_writers::on() {
+        water_light_writers::rewrite(&c.digest, &mut native);
+    }
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
+    let st = structure::structure_for(&p, native.stage == HwStage::Ps);
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
@@ -930,7 +945,7 @@ pub fn emit(
         return original;
     }
     let p = ir::thread_edges(p, &edges)?;
-    let st = structure::structure(&p)?;
+    let st = structure::structure_for(&p, native.stage == HwStage::Ps)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).and_then(supported)
@@ -1128,7 +1143,93 @@ fn emit_program(
     emit_program_ex(c, native, p, st, io, res).map(|(s, w, _)| (s, w))
 }
 
+/// Which programs get the branches that close or leave their loops taken by each host wave
+/// together where cross-lane code depends on the wave ([`emit_program_ex`]):
+/// - `1`: console wave64 compute programs on a host of 32-lane waves;
+/// - `2`: every compute program;
+/// - unset or `0`: none (off by default until it is measured on a drive: the build it came
+///   with was not the one played).
+///
+/// (From readmet3xt-lab/foxhound 0.2.0-pre.3.)
+fn loops_wave(native: &NativeProgram) -> bool {
+    if native.stage != HwStage::Cs {
+        return false;
+    }
+    match std::env::var("LONGROAD_LOOPS_WAVE").ok().as_deref().map(str::trim) {
+        Some("1") => native.wave64 && lower::host_max_wave() == 32,
+        Some("2") => true,
+        _ => false,
+    }
+}
+
+/// [`emit_program_ex_plain`]; a program that comes out depending on the host's waves is
+/// translated once more with the per-lane branches that close or leave its loops taken by
+/// each host wave together ([`structure::structure_wide_host`]), and that translation is the
+/// one given if it needs no wider waves.
+///
+/// Why: the lowering turns the console's wave loops into loops each lane leaves on its own,
+/// and takes the code behind a loop as code the whole wave runs together. On NVIDIA the lanes
+/// that left a loop early run on as a wave of their own, so a ballot, a first-lane read or an
+/// exchange between the halves of a console wave behind the loop saw a part of the wave.
+/// Seen in the water's tile-list program (foxhound's capture water2): the tiles with local
+/// lights never counted themselves in (the lanes without one arrived later and wrote "no lane"
+/// over their ballot), their list stayed empty and those tiles of the water kept no light: dark
+/// rectangles beside lit objects. (From readmet3xt-lab/foxhound 0.2.0-pre.3.)
 fn emit_program_ex(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>, bool), ShaderError> {
+    let first = emit_program_ex_plain(c, native, p, st, io, res);
+    let Ok((_, Some(wave), _)) = &first else {
+        return first;
+    };
+    if !loops_wave(native) || !st.host_wide.is_empty() {
+        return first;
+    }
+    let loops = lower::loop_branches(p, st);
+    if loops.is_empty() {
+        return first;
+    }
+    let needs = lower::take_needs();
+    let again = structure::structure_wide_host(p, &st.wide, &loops).and_then(|st| {
+        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        emit_program_ex_plain(c, native, p, &st, io, &res)
+    });
+    let why = std::env::var_os("LONGROAD_WAVE_WHY").is_some();
+    match again {
+        // A retry that still needs wave64 on a wave32 host did not solve the first lowering's
+        // failure: the first one's needs stay, so `widen` can widen their branches.
+        Ok((shader, Some(w), loose)) if w <= *wave && w <= lower::host_max_wave() => {
+            if why {
+                eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together ({})", loops.len(), hex16(&c.digest));
+            }
+            lower::take_needs();
+            Ok((shader, Some(w), loose))
+        }
+        other => {
+            if why {
+                let what = match &other {
+                    Ok((_, w, _)) => format!("wave {w:?}"),
+                    Err(e) => e.to_string(),
+                };
+                eprintln!("WAVE-LOOPS not taken ({} loop branches, {}): {what}", loops.len(), hex16(&c.digest));
+            }
+            lower::set_needs(needs);
+            first
+        }
+    }
+}
+
+/// A container's digest as hex, for `LONGROAD_WAVE_WHY` lines.
+fn hex16(d: &[u8; 16]) -> String {
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn emit_program_ex_plain(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
@@ -3009,7 +3110,7 @@ mod barycentric_tests {
         let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
         let res = resource::track(&p, &native.layout, native.stage, None)?;
         let io = io::raise(&p, &native)?;
-        let st = structure::structure(&p)?;
+        let st = structure::structure_for(&p, true)?;
         emit(&c, &native, &p, &st, &io, &res)
     }
 

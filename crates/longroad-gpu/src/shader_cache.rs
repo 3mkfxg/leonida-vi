@@ -82,6 +82,14 @@ fn build() -> [u8; 32] {
             "LONGROAD_LDS_LOOP_ATOMICS",
             "LONGROAD_LDS_BOUNDS",
             "LONGROAD_HW_RT",
+            // The water programs' rewrites (longroad-shader emit/water_*.rs, from foxhound 85b56b99).
+            "LONGROAD_WATER_ALL_WRITE",
+            "LONGROAD_WATER_TILE_APPEND",
+            "LONGROAD_WATER_LOCAL_PLAIN",
+            // foxhound 0.2.0-pre.3's loops per host wave and the first thread's LDS set-up
+            // (longroad-shader emit/mod.rs `loops_wave`, lower.rs `first_thread_init`).
+            "LONGROAD_LOOPS_WAVE",
+            "LONGROAD_LDS_FIRST_INIT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

@@ -121,7 +121,9 @@ fn lane_regions_impl(
         let mut regions = Vec::new();
         for (d, e) in st.exits.iter().enumerate() {
             let LaneExit::Branch { when, .. } = *e else { continue };
-            let uniform_branch = st.wide.contains(&d)
+            // (a branch each host wave takes for itself separates the halves of a console wave:
+            // `Structured::host_wide`, after foxhound 0.2.0-pre.3)
+            let uniform_branch = st.wide.contains(&d) && !st.host_wide.contains(&d)
                 || st.bools.support(when).iter().all(|a| match *a {
                     Atom::Uniform(_) => true,
                     Atom::Lane(v) => uniform_cmps.contains(&v),

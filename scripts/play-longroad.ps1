@@ -22,6 +22,9 @@ $more = @{
     # Pipelines: wait at most 30 ms for one, 12 makers at normal priority; the card not kept awake.
     LONGROAD_PIPELINE_WAIT_MS = '30'; LONGROAD_PIPELINE_LOWEST = '0'; LONGROAD_PIPELINE_WORKERS = '12'; LONGROAD_PIPELINE_SLOW = '0'
     LONGROAD_CARD_AWAKE = '0'; LONGROAD_PASSES_HOT = '1'; LONGROAD_HELPER_PRIORITY = '1'
+    # Water tiles with local lights (a car's own lights) lit as plain water tiles, as foxhound does: with it off
+    # the shallows and banks beside water near the car went black.
+    LONGROAD_WATER_LOCAL_PLAIN = '1'
 }
 if (-not $NoRt) {
     # Hardware ray tracing (dakisback2's hwrt.rs): the title's own ray-traced light, no stand-in ambient light.

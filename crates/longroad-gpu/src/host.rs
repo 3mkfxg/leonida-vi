@@ -65,6 +65,9 @@ pub(crate) struct Host {
     /// With [`relay_copy`]: the card's copy queue and the list for it, made
     /// once ([`Host::relay_copying`]); `None` inside if they could not be.
     relay_copying: OnceLock<Option<(Prelude, ID3D12CommandQueue)>>,
+    /// Whether the host device supports anisotropic filtering with point mip
+    /// sampling (`D3D12_OPTIONS19::AnisoFilterWithPointMipSupported`).
+    pub(crate) aniso_point_mip_supported: bool,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1086,7 +1089,18 @@ fn create() -> anyhow::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        tracing::info!("host D3D12 device ready");
+        // (dakisback2 98f216158: anisotropic filtering with point mip sampling, for the sampler port.)
+        let mut options19 = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+        // Older runtimes may not recognize OPTIONS19; that means no support.
+        let aniso_point_mip_supported = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS19,
+                (&raw mut options19).cast(),
+                size_of_val(&options19) as u32,
+            )
+            .is_ok()
+            && options19.AnisoFilterWithPointMipSupported.as_bool();
+        tracing::info!(aniso_point_mip_supported, "host D3D12 device ready");
         crate::upload::reserve_early();
         Ok(Host {
             device,
@@ -1106,6 +1120,7 @@ fn create() -> anyhow::Result<Host> {
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             relay_copying: OnceLock::new(),
+            aniso_point_mip_supported,
         })
     }
 }
@@ -3501,14 +3516,13 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, previous| {
+        if next.0 <= previous.1 {
+            previous.1 = previous.1.max(next.1);
+            return true;
         }
-    }
-    *ranges = out;
+        false
+    });
 }
 
 /// Whether anything is in the air.
@@ -7964,6 +7978,8 @@ impl HostList {
     fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
+        const DEPTH_WRITE: u32 = 0x10;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         // The copies (depth texture, twin, whether into the twin); the
@@ -7985,34 +8001,65 @@ impl HostList {
         }
         drop(twins);
         // A copy runs with its textures in the copy states: each moves
-        // there from its real state, and from there to the state the list
-        // starts with (back to its real state if the list does not use it).
+        // there from its real state, and (after any depth-plane pass for
+        // twin -> depth syncs on 2-plane depth+stencil textures) from there
+        // to the state the list starts with (or back to its real state if
+        // the list does not track it).
         let mut to_copy = Vec::new();
+        let mut to_plane = Vec::new();
         let mut barriers = Vec::new();
         let mut copying = std::collections::HashMap::new();
         for (depth, twin, colour) in &syncs {
+            let has_plane = !*colour && twin.plane.is_some();
             let (from, to) = if *colour {
                 (depth, &twin.colour)
             } else {
                 (&twin.colour, depth)
             };
-            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+            for (texture, state, final_state) in [
+                (from, COPY_SOURCE, COPY_SOURCE),
+                (to, COPY_DEST, if has_plane { DEPTH_WRITE } else { COPY_DEST }),
+            ] {
                 let key = std::sync::Arc::as_ptr(texture) as usize;
                 let real = texture.state.load(Ordering::Relaxed);
-                copying.insert(key, state);
+                copying.insert(key, final_state);
                 if real != state {
                     to_copy.push(transition(
                         &texture.texture,
                         host_state(real),
                         host_state(state),
                     ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
-                            &texture.texture,
-                            host_state(state),
-                            host_state(real),
-                        ));
-                    }
+                }
+                if !states.contains_key(&key) && final_state != real {
+                    barriers.push(transition(
+                        &texture.texture,
+                        host_state(final_state),
+                        host_state(real),
+                    ));
+                }
+            }
+            if has_plane && let Some(plane) = &twin.plane {
+                to_plane.push(transition(
+                    &depth.texture,
+                    host_state(COPY_DEST),
+                    host_state(DEPTH_WRITE),
+                ));
+                let key = std::sync::Arc::as_ptr(plane) as usize;
+                let real = plane.state.load(Ordering::Relaxed);
+                copying.insert(key, PIXEL_SHADER_RESOURCE);
+                if real != PIXEL_SHADER_RESOURCE {
+                    to_plane.push(transition(
+                        &plane.texture,
+                        host_state(real),
+                        host_state(PIXEL_SHADER_RESOURCE),
+                    ));
+                }
+                if !states.contains_key(&key) && PIXEL_SHADER_RESOURCE != real {
+                    barriers.push(transition(
+                        &plane.texture,
+                        host_state(PIXEL_SHADER_RESOURCE),
+                        host_state(real),
+                    ));
                 }
             }
         }
@@ -8086,6 +8133,14 @@ impl HostList {
                 }
                 for (upload, _) in uploads {
                     upload.record(list);
+                }
+                if !to_plane.is_empty() {
+                    list.ResourceBarrier(&to_plane);
+                }
+                for (depth, twin, colour) in &syncs {
+                    if !*colour && let Some(plane) = &twin.plane {
+                        record_plane_pass(list, &depth.texture, &plane.texture);
+                    }
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -11020,10 +11075,15 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        // With frame generation showing more frames than are rendered, both rates.
+        // With frame generation showing more frames than are rendered, both rates. The build's own name and
+        // whether hardware RT runs, so screenshots (the PortWatch Lab's evidence) tell it from upstream's.
+        let rt = if crate::hwrt::active() { "RT on" } else { "RT off" };
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | Longroad {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
-            per => format!(" | Longroad {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
+            1 => format!(" | Longroad ({rt}) {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
+            per => format!(
+                " | Longroad ({rt}) {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame",
+                fps * f64::from(per)
+            ),
         };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);

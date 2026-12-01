@@ -1701,6 +1701,62 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// Whether a texture described by `desc` gets its host copy when a view of
+/// it is written into a view heap, instead of on its first use: one the
+/// host writes through unordered access alone (no target or depth flag)
+/// whose texels take `most` bytes or fewer.
+///
+/// A host copy is made when a list names its texture. A target or a depth
+/// texture is always named, by the list that binds it. A texture written
+/// through unordered access may never be: the title's programs can take
+/// both the view they write and the view they read from the view heap by an
+/// index they read from a buffer, and then no list names it. The terrain's
+/// virtual texture does: its page table (256x256 R16_UINT, six levels) is
+/// written by `terrain_indirection_texture:CS_UpdateIndirection` and read
+/// by the tessellated terrain's `PS_TexturedDeferred` that way. Its slot
+/// waited for a whole run and read as nothing, so every lookup gave page 0:
+/// one tile of the atlas repeated over the ground next to water, and
+/// changed as the title drew that page again.
+///
+/// The size keeps this to tables. Of the 39 such textures nothing else had
+/// made after 4,200 frames at a beach, 33 were under 1 MiB (1.9 MiB
+/// together, the page table among them); the other six took 91 MiB.
+#[cfg(windows)]
+fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    const UNORDERED: u32 = 0x4;
+    if desc.dimension == BUFFER || desc.flags & TARGET_DEPTH_UNORDERED != UNORDERED {
+        return false;
+    }
+    let Some((bytes, block)) = element(desc.format) else {
+        return false;
+    };
+    let first = desc.width.div_ceil(block)
+        * u64::from(desc.height).div_ceil(block)
+        * bytes
+        * u64::from(desc.depth_or_array_size.max(1))
+        * u64::from(desc.sample_count.max(1));
+    // (All levels are a third more than the first.)
+    let all = if desc.mip_levels == 1 { first } else { first + first / 3 };
+    all <= most
+}
+
+/// Whether texture `this` gets its host copy when a view of it is written
+/// into a view heap ([`made_with_view`]). `LONGROAD_UNORDERED_NOW_KB` is the
+/// most its texels take, 1024 by default; 0: none does, as before.
+#[cfg(windows)]
+pub(crate) fn made_with_its_view(this: This) -> bool {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("LONGROAD_UNORDERED_NOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+            << 10
+    });
+    !this.is_null() && most > 0 && made_with_view(&resource(this).desc, most)
+}
+
 /// Whether `this` is a texture whose host copy is not made yet (and may
 /// still be): a descriptor slot written with a view of it waits
 /// (`crate::descriptor::make_waiting`).
@@ -3555,7 +3611,7 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
 
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
-/// a buffer or a texture with planes.
+/// buffers, multi-plane textures, and layouts we cannot address.
 #[cfg(windows)]
 pub(crate) fn title_texture(this: This) -> Option<(longroad_formats::texture::Layout, usize, usize)> {
     if this.is_null() {
@@ -3566,10 +3622,27 @@ pub(crate) fn title_texture(this: This) -> Option<(longroad_formats::texture::La
         return None;
     }
     let t = texture_layout(&r.desc)?;
-    let [plane] = &t.planes[..] else {
+    let [mut plane]: [_; 1] = t.planes.try_into().ok()?;
+    let at = r.data() as usize;
+    const R32_FLOAT: u32 = 41;
+    if r.desc.format == R32_FLOAT && at.is_multiple_of(65536) {
+        use longroad_formats::texture::RenderPipeConfig;
+        let pipes = match crate::console::current() {
+            crate::console::Console::SeriesS => RenderPipeConfig::Pipes8Packers4,
+            crate::console::Console::SeriesX => RenderPipeConfig::Pipes32Packers8,
+        };
+        plane.layout.configure_render_xor(pipes);
+    }
+    if !plane.layout.addressable() {
+        // Recording and waiting for a GPU copy cannot produce a CPU-visible
+        // plane if the console's address equation is unavailable.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(width = r.desc.width, height = r.desc.height,
+            format = r.desc.format, swizzle = plane.layout.desc.swizzle.0,
+            "a texture of a kind copied back (LONGROAD_TEXTURE_BACK) is left alone: its console layout is not addressed here"));
         return None;
-    };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    }
+    Some((plane.layout, at, t.size as usize))
 }
 
 /// The bytes of title memory a texture with the resource description
@@ -3997,6 +4070,34 @@ mod tests {
         }
     }
 
+    /// The terrain's page table (unordered access alone, 175 KiB with its
+    /// levels) is made with its view; a target, a depth texture, a texture
+    /// the title fills, a buffer and a big unordered-access texture wait
+    /// for their first use, and a limit of 0 leaves all to wait.
+    #[test]
+    fn small_unordered_textures_are_made_with_their_views() {
+        const MIB: u64 = 1 << 20;
+        let with = |d: ResourceDesc, flags: u32| ResourceDesc { flags, ..d };
+        let page_table = with(texture(256, 256, 57, 6), 0x4);
+        assert!(made_with_view(&page_table, MIB));
+        assert!(!made_with_view(&page_table, 0));
+        // 256 x 256 x 2 bytes and a third: over 170 KiB, under 175.
+        assert!(!made_with_view(&page_table, 170 << 10));
+        assert!(made_with_view(&page_table, 175 << 10));
+        // Named by the lists that bind them: target, depth, target with unordered access.
+        for flags in [0x1, 0x2, 0x5] {
+            assert!(!made_with_view(&with(texture(256, 256, 57, 6), flags), MIB), "flags {flags:#x}");
+        }
+        // Filled by the title: the texture pass makes it.
+        assert!(!made_with_view(&texture(256, 256, 57, 6), MIB));
+        assert!(!made_with_view(&with(buffer(4096), 0x4), MIB));
+        // A full-screen half-float texture (28.8 MiB at 2560x1440) waits.
+        assert!(!made_with_view(&with(texture(2560, 1440, 10, 1), 0x4), MIB));
+        // Block-compressed: by blocks (1024x1024 BC1 is 512 KiB).
+        assert!(made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), 512 << 10));
+        assert!(!made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), (512 << 10) - 1));
+    }
+
     fn texture(width: u64, height: u32, format: u32, mips: u16) -> ResourceDesc {
         ResourceDesc {
             dimension: 3,
@@ -4006,6 +4107,24 @@ mod tests {
             mip_levels: mips,
             layout: 0,
             ..buffer(0)
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn water_readback_requires_an_addressable_console_plane() {
+        for (swizzle, bias, supported) in [(0x105, 0, true), (0x11b, 0, true),
+            (0x11b, 256, false), (0x119, 0, false)] {
+            let desc = ResourceDesc { layout: swizzle, flags: 4, ..texture(256, 256, 41, 1) };
+            let bytes = footprint(&desc).unwrap().size as usize;
+            let memory = vec![0u8; bytes + 65536 + bias];
+            let at = (memory.as_ptr() as usize).next_multiple_of(65536) + bias;
+            let mut r = std::ptr::null();
+            assert_eq!(create_at_address(std::ptr::null(), at as u64, &desc, 0,
+                std::ptr::null(), &PAGEABLE_IIDS[0], &mut r), object::S_OK);
+            let destination = title_texture(r).map(|(_, base, extent)| (base, extent));
+            assert_eq!(destination, supported.then_some((at, bytes)));
+            assert_eq!(resource_release(r), 0);
         }
     }
 
@@ -5331,5 +5450,238 @@ float4 lit() : SV_Target { return 1.0; }
         drop(held);
         assert!(!textures().contains(&(source as usize)), "the last reference frees it");
         resource_release(view);
+    }
+
+    /// Cross-list twin reconciliation in `HostList::prelude()` must run
+    /// `record_plane_pass` (not only `record_twin_copy`) when a prior list left
+    /// a 2-plane depth+stencil twin ahead of `depth` and the next list reads `depth`.
+    #[cfg(windows)]
+    #[test]
+    fn prelude_syncs_depth_plane_twin_across_lists() {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        const DEPTH_WRITE: u32 = 0x10;
+        const COPY_SOURCE: u32 = 0x800;
+
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let null = std::ptr::null();
+        let desc = ResourceDesc {
+            flags: 6, // ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS
+            ..texture(4, 4, 118, 1) // D16_UNORM_S8_UINT -> R24G8 depth + R16 plane twin
+        };
+        let mut depth = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &desc,
+                DEPTH_WRITE,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut depth,
+            ),
+            S_OK
+        );
+        let host_depth = host_resource(depth).unwrap();
+        let Some(tw) = twin(depth) else {
+            return;
+        };
+        let Some(plane) = twin_plane_resource(depth) else {
+            return;
+        };
+
+        // Upload known class value 128 into every texel of `twin.plane` (R16 typeless).
+        let class: u16 = 128;
+        let mut pattern = vec![0u8; 1024];
+        for row in 0..4usize {
+            for col in 0..4usize {
+                let at = row * 256 + col * 2;
+                pattern[at..at + 2].copy_from_slice(&class.to_le_bytes());
+            }
+        }
+        let (upload, data) = host.upload_buffer(1024).unwrap();
+        // SAFETY: mapped 1024-byte upload buffer.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), data, 1024) };
+        let readback: ID3D12Resource = {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_READBACK,
+                ..Default::default()
+            };
+            let bdesc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 1024,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut made = None;
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &bdesc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut made,
+                    )
+                    .unwrap();
+            }
+            made.unwrap()
+        };
+
+        let whole = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let rows = |buffer: &ID3D12Resource, format: i32| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT(format),
+                        Width: 4,
+                        Height: 4,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                },
+            },
+        };
+
+        // List 1: clear `depth` to 0.0 and populate `twin.plane` with class=128.
+        let prep = host.new_list().unwrap();
+        let dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D24_UNORM_S8_UINT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let dsv = host.dsv(host_depth, Some(&dsv_desc));
+        let moved = crate::host::transition;
+        unsafe {
+            prep.list.ClearDepthStencilView(
+                dsv,
+                D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                0.0,
+                0,
+                None,
+            );
+            prep.list.ResourceBarrier(&[moved(
+                plane,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            prep.list.CopyTextureRegion(&whole(plane), 0, 0, 0, &rows(&upload, 53), None);
+            prep.list.ResourceBarrier(&[moved(
+                plane,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        prep.close();
+        host.execute(&[&prep]);
+
+        // Simulate a prior list leaving `depth` behind `twin` (bit 0 = 1).
+        tw.behind.store(1, Ordering::Relaxed);
+
+        // List 2: uses `depth` directly (`needs[0] = true`), so `prelude()`
+        // must copy `twin.colour` AND run `record_plane_pass(depth, plane)`.
+        let reader = host.new_list().unwrap();
+        assert!(reader.twin_use(depth, false, false));
+        crate::list::ensure_state(&reader, depth, COPY_SOURCE);
+        unsafe {
+            reader
+                .list
+                .CopyTextureRegion(&rows(&readback, 44), 0, 0, 0, &whole(host_depth), None);
+        }
+        reader.close();
+        host.execute(&[&reader]);
+
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            readback
+                .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 1024 }), Some(&mut mapped))
+                .unwrap();
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 1024);
+            let expected_z = ((f32::from(class) * f32::from_bits(0x3780_0080)) * 16_777_215.0)
+                .round() as u32;
+            for row in 0..4usize {
+                for col in 0..4usize {
+                    let at = row * 256 + col * 4;
+                    let word = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+                    let z24 = word & 0x00FF_FFFF;
+                    assert!(
+                        z24.abs_diff(expected_z) <= 1,
+                        "prelude must sync depth plane via record_plane_pass at ({col},{row}): got z24={z24:#x}, expected ~{expected_z:#x}"
+                    );
+                }
+            }
+            readback.Unmap(0, None);
+        }
+
+        assert_eq!(slot::<Release>(depth, 0x10)(depth), 0);
+    }
+
+    /// A resource-specific UAV barrier on a 2-plane depth+stencil texture must
+    /// emit UAV barriers on both `twin.colour` (stencil) and `twin.plane` (depth).
+    #[cfg(windows)]
+    #[test]
+    fn uav_barrier_on_two_plane_depth_covers_both_colour_and_plane_twins() {
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let null = std::ptr::null();
+        let desc = ResourceDesc {
+            flags: 6, // ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS
+            ..texture(4, 4, 118, 1)
+        };
+        let mut depth = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &desc,
+                0x10, // DEPTH_WRITE
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut depth,
+            ),
+            S_OK
+        );
+        let Some(colour) = twin_resource(depth) else {
+            return;
+        };
+        let Some(plane) = twin_plane_resource(depth) else {
+            return;
+        };
+        let list = host.new_list().unwrap();
+        let uav = crate::list::Barrier {
+            kind: 2,
+            flags: 0,
+            first: depth,
+            second: 0,
+            last: 0,
+        };
+        let mut out = Vec::new();
+        crate::list::push_host_barriers(&list, &uav, &mut out);
+        assert_eq!(out.len(), 2, "expected UAV barriers for both stencil and depth twins");
+        assert_eq!(out[0].kind, 2);
+        assert_eq!(out[1].kind, 2);
+        assert_eq!(out[0].first, colour.as_raw().cast_const().cast());
+        assert_eq!(out[1].first, plane.as_raw().cast_const().cast());
+        list.close();
+        assert_eq!(slot::<Release>(depth, 0x10)(depth), 0);
     }
 }
