@@ -30,7 +30,7 @@ body:
     id: gpu
     attributes:
       label: Graphics card and its video memory
-      placeholder: RTX 4070 12 GB
+      placeholder: RTX 4070 12 GB, or RX 7800 XT 16 GB
     validations:
       required: true
   - type: input
@@ -50,8 +50,8 @@ body:
   - type: input
     id: driver
     attributes:
-      label: NVIDIA driver version
-      placeholder: "581.57"
+      label: Graphics driver version
+      placeholder: "NVIDIA 581.57, or AMD Adrenalin 25.11.1"
   - type: dropdown
     id: windows
     attributes:

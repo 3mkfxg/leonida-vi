@@ -1,24 +1,255 @@
-# Starts the game with hardware DXR ray tracing and the settings it was measured with,
-# through this tree's scripts\launch.ps1 (Series X profile, 2560x1440, DLSS Quality by default; its F1 menu
-# works as usual). Build first:  cargo build --release -p longroad --features mimalloc
-# Usage: .\scripts\play-longroad.ps1 -Exe <path to game_scarlett_master.exe> [-Build release|diag] [-Preload] [-NoRt]
-# -NoRt: the same settings without ray tracing (the title's own stand-in light, launch.ps1's LONGROAD_AMBIENT);
-# without it, an RT-off run had to go through launch.ps1 alone and missed everything below (PortWatch Lab,
-# 2026-12-01: an RTX 4080 at 14.6 fps RT off against 18.9 RT on).
-param([Parameter(Mandatory)][string]$Exe, [string]$Build = 'release', [switch]$Preload, [switch]$NoRt)
-$more = @{
-    # Our threads and the driver's on the processor die the title does not use, with 6 list translators
-    # (after KyleS98/VIctory-Neo's LONGROAD_OWN_CPUS). Measured on a Ryzen 9 5950X; on a one-die CPU leave both out.
-    LONGROAD_OTHER_LLC = '1'; LONGROAD_THIN_THREADS = '6'
+<#
+.SYNOPSIS
+    Starts your own copy of the game with longroad: it looks at your PC (NVIDIA, AMD or Intel graphics), picks the
+    settings that fit it, shows them, and starts the game. Double-click Play-Longroad.cmd, or run this script.
+
+.DESCRIPTION
+    What it picks from your hardware (every choice can be overridden with the switches below):
+      - Graphics: the card with the most memory of its own (laptops have two). -Gpu picks another vendor's.
+      - Ray tracing: on where the card has DXR 1.1 hardware: NVIDIA RTX, AMD Radeon RX 6000/7000/9000, Intel Arc.
+        Off otherwise (the game's stand-in light).
+      - Upscaler: DLSS Quality on NVIDIA when NVIDIA's files are there (Get-NVIDIA-DLSS.cmd fetches them once);
+        the game's own upscaler on AMD and Intel (DLSS is NVIDIA's only).
+      - Frame generation (with -FrameGen): DLSS 2x on RTX 40/50; AMD's FSR 3 on other cards with the Series S
+        profile (Get-AMD-FSR.cmd fetches AMD's files once).
+      - Console profile: Series X (2560x1440) on cards with 10 GB of video memory or more; Series S (lighter,
+        softer) under 10 GB. The Series X profile does not fit an 8 GB card.
+      - Memory: the texture settings longroad was measured with on cards over 12 GB; lighter handling on smaller ones.
+      - Processor: on a CPU with two dies (Ryzen 9: two L3 caches) longroad's own threads go to the die the game
+        uses least; on one-die CPUs that is left out.
+      - Frames: capped at 30 (the game's world runs too fast above 30).
+    In the game: F1 opens the settings menu, F3 the numbers panel. What F1 saves (longroad-settings.txt) is applied
+    at every start, over these choices; delete that file to go back to them.
+
+.PARAMETER Exe
+    The game's game_scarlett_master.exe. Not needed if longroad.toml names your game folder (game_dir).
+.PARAMETER Gpu
+    Auto (default), Nvidia, Amd or Intel: which kind of card to set up for (and, with two cards, which to use).
+.PARAMETER NoRt
+    Ray tracing off: the game's stand-in light instead (a little faster; same settings otherwise).
+.PARAMETER Console
+    Auto (default), SeriesX or SeriesS.
+.PARAMETER Dlss
+    Auto (default: Quality on NVIDIA), Quality, Balanced, Performance, DLAA or Off (the game's own upscaler).
+.PARAMETER Output
+    1440 (default: 2560x1440) or 4K (3840x2160 output).
+.PARAMETER Lab
+    The PortWatch Lab's test rule in one switch: 4K output, a 2560x1440 scene (DLSS Quality on NVIDIA, the game's
+    own upscaler elsewhere), no frame generation.
+.PARAMETER FrameGen
+    Frame generation, 2x (see above). Smoother picture; the game still reacts at the rendered rate.
+.PARAMETER Fps
+    The frame cap (default 30). Above 30 the game's world runs too fast.
+.PARAMETER Preload
+    The warm-up first, in a window that shows its progress: every shader and every pipeline this PC has seen are
+    made before the game starts (minutes; later starts are smoother).
+.PARAMETER Check
+    Only shows what it found and what it would start with; starts nothing.
+.PARAMETER Build
+    release (default) or diag (the diagnostics build: slower, for bug reports).
+.PARAMETER More
+    Extra LONGROAD_ switches, e.g. -More @{ LONGROAD_WATER_LIGHT = '0' }.
+
+.EXAMPLE
+    .\scripts\play-longroad.ps1
+    Picks everything from your PC and longroad.toml and starts the game.
+.EXAMPLE
+    .\scripts\play-longroad.ps1 -Check
+    Shows what it found and what it would do.
+.EXAMPLE
+    .\scripts\play-longroad.ps1 -Preload
+    Warms up first (with a progress window), then plays.
+.EXAMPLE
+    .\scripts\play-longroad.ps1 -Lab
+    The PortWatch Lab's rule, for Lab reports.
+#>
+param(
+    [string]$Exe,
+    [ValidateSet('Auto', 'Nvidia', 'Amd', 'Intel')][string]$Gpu = 'Auto',
+    [switch]$NoRt,
+    [ValidateSet('Auto', 'SeriesX', 'SeriesS')][string]$Console = 'Auto',
+    [ValidateSet('Auto', 'Quality', 'Balanced', 'Performance', 'DLAA', 'Off')][string]$Dlss = 'Auto',
+    [ValidateSet('1440', '4K')][string]$Output = '1440',
+    [switch]$Lab,
+    [switch]$FrameGen,
+    [ValidateRange(10, 1000)][int]$Fps = 30,
+    [switch]$Preload,
+    [switch]$Check,
+    [ValidateSet('release', 'diag')][string]$Build = 'release',
+    [switch]$SeriesS,
+    [hashtable]$More = @{},
+    # For trying the choices for another card on this PC: 'name,GB', e.g. 'AMD Radeon RX 9070 XT,16'.
+    [string]$TestCard
+)
+$repo = Split-Path $PSScriptRoot -Parent
+
+function Say([string]$label, [string]$text, [string]$color = 'Gray') {
+    Write-Host ('  {0,-14}' -f $label) -NoNewline -ForegroundColor DarkGray
+    Write-Host $text -ForegroundColor $color
+}
+function Stop-With([string[]]$lines) {
+    Write-Host ''
+    foreach ($l in $lines) { Write-Host "  $l" -ForegroundColor Yellow }
+    Write-Host ''
+    exit 1
+}
+
+# ---- What this PC has --------------------------------------------------------------------------------------
+# Every display adapter's own record (its name, vendor and memory; Win32_VideoController's AdapterRAM stops at 4 GB).
+$adapters = @()
+$class = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+foreach ($k in Get-ChildItem $class -ErrorAction SilentlyContinue) {
+    $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
+    if (-not $p -or -not $p.DriverDesc -or $p.DriverDesc -match 'Basic Display|Basic Render|Remote|Virtual|Meta|Parsec|Hyper-V') { continue }
+    $ven = "$($p.MatchingDeviceId)".ToLower()
+    $vendor = if ($ven -match 'ven_10de' -or $p.DriverDesc -match 'NVIDIA') { 'Nvidia' }
+              elseif ($ven -match 'ven_1002' -or $p.DriverDesc -match 'AMD|Radeon') { 'Amd' }
+              elseif ($ven -match 'ven_8086' -or $p.DriverDesc -match 'Intel') { 'Intel' } else { 'Other' }
+    $mem = 0.0; if ($p.'HardwareInformation.qwMemorySize') { $mem = [math]::Round([double]$p.'HardwareInformation.qwMemorySize' / 1GB, 1) }
+    $adapters += [pscustomobject]@{ Name = $p.DriverDesc.Trim(); Vendor = $vendor; VramGb = $mem }
+}
+# Only adapters Windows has running (the class key keeps records of removed cards too).
+$running = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.Name.Trim() })
+$present = @($adapters | Where-Object { $running -contains $_.Name })
+if ($present.Count -gt 0) { $adapters = $present }
+if ($TestCard) {
+    $n, $gb = $TestCard -split ',', 2
+    $v = if ($n -match 'NVIDIA|GeForce|RTX') { 'Nvidia' } elseif ($n -match 'AMD|Radeon') { 'Amd' } elseif ($n -match 'Intel|Arc') { 'Intel' } else { 'Other' }
+    $adapters = @([pscustomobject]@{ Name = "$n (test)"; Vendor = $v; VramGb = [double]$gb })
+}
+$gpuWhy = 'detected'
+$pick = if ($Gpu -ne 'Auto') { $gpuWhy = 'asked for'; $adapters | Where-Object Vendor -eq $Gpu | Sort-Object VramGb -Descending | Select-Object -First 1 }
+        else { $adapters | Sort-Object VramGb -Descending | Select-Object -First 1 }
+if (-not $pick) {
+    if ($Gpu -ne 'Auto') { $pick = [pscustomobject]@{ Name = "no $Gpu card found (set up as one anyway)"; Vendor = $Gpu; VramGb = 0.0 } }
+    else { $pick = [pscustomobject]@{ Name = 'unknown'; Vendor = 'Other'; VramGb = 0.0 } }
+}
+$cardName = $pick.Name; $vendor = $pick.Vendor; $vramGb = $pick.VramGb
+$vendorName = @{ Nvidia = 'NVIDIA'; Amd = 'AMD'; Intel = 'Intel'; Other = 'unknown' }[$vendor]
+if ($vendor -eq 'Nvidia' -and -not $TestCard -and (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
+    $mb = "$(& nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1)".Trim()
+    if ($mb -match '^\d+$') { $vramGb = [math]::Round([double]$mb / 1024, 1) }
+}
+# DXR 1.1 hardware (what the game's ray tracing needs here), and the NVIDIA generation for frame generation.
+$generation = 0
+if ($cardName -match 'RTX\s*(\d)0\d0') { $generation = [int]$Matches[1] }
+$rtCard = switch ($vendor) {
+    'Nvidia' { $cardName -match 'RTX' }
+    'Amd' { $cardName -match 'RX\s*(6|7|9)\d{3}|Radeon\s*(680M|780M|880M|890M)' }
+    'Intel' { $cardName -match 'Arc' }
+    default { $false }
+}
+
+# The processor: name, cores, and how many L3 caches (one per die on a Ryzen with two CCDs).
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+$cpuName = $cpu.Name.Trim()
+$cores = (Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum
+if (-not ('LongroadCpu' -as [type])) { Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class LongroadCpu {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetLogicalProcessorInformationEx(int relationship, IntPtr buffer, ref uint length);
+    // Level-3 caches (RelationCache = 2; CACHE_RELATIONSHIP.Level is the byte after Relationship and Size).
+    public static int L3Caches() {
+        uint length = 0;
+        GetLogicalProcessorInformationEx(2, IntPtr.Zero, ref length);
+        if (length == 0) return 0;
+        IntPtr buffer = Marshal.AllocHGlobal((int)length);
+        try {
+            if (!GetLogicalProcessorInformationEx(2, buffer, ref length)) return 0;
+            int count = 0; long at = 0;
+            while (at < length) {
+                IntPtr p = new IntPtr(buffer.ToInt64() + at);
+                int relationship = Marshal.ReadInt32(p), size = Marshal.ReadInt32(p, 4);
+                if (size <= 0) break;
+                if (relationship == 2 && Marshal.ReadByte(p, 8) == 3) count++;
+                at += size;
+            }
+            return count;
+        } finally { Marshal.FreeHGlobal(buffer); }
+    }
+}
+'@ }
+$dies = [LongroadCpu]::L3Caches()
+$ramGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+
+# ---- The game, the build, NVIDIA's and AMD's files ---------------------------------------------------------
+$toml = if ($env:LONGROAD_CONFIG) { $env:LONGROAD_CONFIG } else { Join-Path $repo 'longroad.toml' }
+if (-not $Exe) {
+    if (-not (Test-Path $toml)) {
+        Stop-With @('No longroad.toml yet. In this folder:', '  copy longroad.example.toml longroad.toml',
+                    "then open it and set game_dir to your game's folder (outside this repository).")
+    }
+    $line = Select-String -Path $toml -Pattern "^\s*game_dir\s*=\s*['`"]([^'`"]+)['`"]" | Select-Object -First 1
+    if (-not $line) { Stop-With @('longroad.toml has no game_dir line: set it to your game''s folder.') }
+    $Exe = Join-Path $line.Matches[0].Groups[1].Value 'game_scarlett_master.exe'
+}
+if (-not (Test-Path -LiteralPath $Exe)) {
+    Stop-With @("The game is not at: $Exe", 'Check game_dir in longroad.toml (the folder holding game_scarlett_master.exe), or pass -Exe.')
+}
+$longroad = Join-Path $repo "target\$Build\longroad.exe"
+$streamline = if ($env:LONGROAD_STREAMLINE_DIR) { $env:LONGROAD_STREAMLINE_DIR } else { Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
+$dlssFiles = Test-Path (Join-Path $streamline 'sl.interposer.dll')
+$fidelityfx = if ($env:LONGROAD_FIDELITYFX_DIR) { $env:LONGROAD_FIDELITYFX_DIR } else { Join-Path $repo 'amd-sdk\FidelityFX\bin' }
+$fsrFiles = [bool](Get-ChildItem $fidelityfx -Filter '*.dll' -ErrorAction SilentlyContinue | Select-Object -First 1)
+
+# ---- The choices -----------------------------------------------------------------------------------------------
+$notes = New-Object System.Collections.Generic.List[string]
+$rt = $rtCard -and -not $NoRt
+if (-not $rtCard -and -not $NoRt) { $notes.Add("Ray tracing needs DXR 1.1 hardware (NVIDIA RTX, AMD RX 6000 or newer, Intel Arc): off on $cardName.") }
+if ($rt -and $vendor -ne 'Nvidia') { $notes.Add("Ray tracing on $vendorName cards is new in longroad: if it is slow or looks wrong, -NoRt, and please report it.") }
+if ($vendor -eq 'Other') { $notes.Add('Graphics card not recognised: set up without DLSS and ray tracing (-Gpu picks a vendor).') }
+
+if ($SeriesS) { $Console = 'SeriesS' }
+if ($Lab) {
+    $Console = 'SeriesX'; $Output = '4K'; $consoleLab = $true
+    $Dlss = if ($vendor -eq 'Nvidia') { 'Quality' } else { 'Off' }
+    if ($FrameGen) { $notes.Add('-Lab: frame generation stays off (the Lab''s rule).'); $FrameGen = $false }
+}
+$consoleWhy = ''
+if ($Console -eq 'Auto') {
+    if ($vramGb -gt 0 -and $vramGb -lt 10) {
+        $Console = 'SeriesS'; $consoleWhy = "under 10 GB of video memory ($vramGb GB)"
+    } else {
+        $Console = 'SeriesX'; $consoleWhy = if ($vramGb -gt 0) { "$vramGb GB of video memory" } else { 'video memory unknown' }
+    }
+} elseif ($consoleLab) { $consoleWhy = 'the Lab''s rule' } else { $consoleWhy = 'asked for' }
+if ($Console -eq 'SeriesX' -and $vramGb -gt 0 -and $vramGb -lt 10) {
+    $notes.Add("Series X on $vramGb GB: it needs about 9.5 GB at 4K output; expect stutter and missing textures.")
+}
+if ($Console -eq 'SeriesS' -and $Output -eq '4K') { $notes.Add('Series S makes its own output size: -Output 4K is for Series X.') }
+
+$dlssWhy = ''
+if ($vendor -ne 'Nvidia') {
+    if ($Dlss -notin 'Auto', 'Off') { $notes.Add('DLSS is NVIDIA''s only: the game''s own upscaler instead.') }
+    $Dlss = 'Off'; $dlssWhy = "DLSS is NVIDIA's; on $vendorName the game's own"
+} elseif (-not $dlssFiles) {
+    if ($Dlss -ne 'Off') { $notes.Add('No DLSS files yet: run Get-NVIDIA-DLSS.cmd in this folder once (NVIDIA''s own files, about 70 MB).') }
+    $Dlss = 'Off'; $dlssWhy = 'no DLSS files'
+} elseif ($Dlss -eq 'Auto') { $Dlss = 'Quality'; $dlssWhy = 'default' } else { $dlssWhy = 'asked for' }
+if ($Lab -and $vendor -ne 'Nvidia') { $dlssWhy = 'the Lab''s rule: the game''s own upscaler at 4K output' }
+
+$fgType = 'auto'; $fgWhat = 'off'
+if ($FrameGen) {
+    if ($vendor -eq 'Nvidia' -and $generation -ge 4 -and $Dlss -ne 'Off') { $fgType = 'dlss'; $fgWhat = 'DLSS 2x' }
+    elseif ($Console -eq 'SeriesS') {
+        if ($fsrFiles) { $fgType = 'fsr'; $fgWhat = 'AMD FSR 3, 2x' }
+        else { $notes.Add('FSR 3 frame generation needs AMD''s files: run Get-AMD-FSR.cmd in this folder once. Left off.'); $FrameGen = $false }
+    } else {
+        $notes.Add($(if ($vendor -eq 'Nvidia') { 'DLSS frame generation needs an RTX 40 or 50 card and DLSS on; FSR 3 frame generation here needs -Console SeriesS. Left off.' }
+                     else { 'FSR 3 frame generation works here with the Series S profile only (-Console SeriesS). Left off.' }))
+        $FrameGen = $false
+    }
+}
+
+# longroad's settings (measured on an RTX 5080, Ryzen 9 5950X, 48 GB; the same on every card unless said).
+$set = @{
     # Guarded textures nothing wrote are hashed every 64th frame, not every 8th.
     LONGROAD_TEXTURE_HASH_EVERY = '64'
     # Prepare the next submission while the last is sent.
     LONGROAD_SUBMIT_SPLIT = '1'; LONGROAD_OFF_LINE = '1'
-    # The title's write faults handled beside the guards (this tree's switches; if white screens appear, remove).
+    # The game's write faults handled beside the guards (if white screens appear, remove these three).
     LONGROAD_FAULT_UNLOCKED = '1'; LONGROAD_STORE_BESIDE = '1'; LONGROAD_COPY_BESIDE = '1'
-    # Texture streaming for cards over 12 GB, no slot eviction (pop-in over freezes).
-    LONGROAD_TEXSPK_PASS_MS = '16'; LONGROAD_TEXTURE_CATCHUP = '1'; LONGROAD_TEXTURE_STAGE_MS = '24'
-    LONGROAD_TEXTURE_ROOM_PERCENT = '90'; LONGROAD_SLOT_EVICT = '0'
     # Pipelines: wait at most 30 ms for one, 12 makers at normal priority; the card not kept awake.
     LONGROAD_PIPELINE_WAIT_MS = '30'; LONGROAD_PIPELINE_LOWEST = '0'; LONGROAD_PIPELINE_WORKERS = '12'; LONGROAD_PIPELINE_SLOW = '0'
     LONGROAD_CARD_AWAKE = '0'; LONGROAD_PASSES_HOT = '1'; LONGROAD_HELPER_PRIORITY = '1'
@@ -26,10 +257,74 @@ $more = @{
     # the shallows and banks beside water near the car went black.
     LONGROAD_WATER_LOCAL_PLAIN = '1'
 }
-if (-not $NoRt) {
-    # Hardware ray tracing (dakisback2's hwrt.rs): the title's own ray-traced light, no stand-in ambient light.
-    $more.LONGROAD_HW_RT = '1'; $more.LONGROAD_AMBIENT = '0'
+$memoryWhy = ''
+if ($vramGb -gt 12.5) {
+    # Texture streaming for cards over 12 GB, no slot eviction (pop-in over freezes).
+    $set.LONGROAD_TEXSPK_PASS_MS = '16'; $set.LONGROAD_TEXTURE_CATCHUP = '1'; $set.LONGROAD_TEXTURE_STAGE_MS = '24'
+    $set.LONGROAD_TEXTURE_ROOM_PERCENT = '90'; $set.LONGROAD_SLOT_EVICT = '0'
+    $memoryWhy = 'textures kept on the card (over 12 GB)'
+} else {
+    $memoryWhy = 'lighter memory handling (12 GB or less)'
 }
-# Frames capped at 30: the title steps its world by at least 1/30 s a frame, so uncapped (launch's default) the
-# game ran fast above 30 fps (1.7x at 50 fps indoors). Frames slower than that are not held back.
-& (Join-Path $PSScriptRoot 'launch.ps1') -Exe $Exe -Build $Build -Fps 30 -More $more -Preload:$Preload -NoFrameGenReady
+$cpuWhy = ''
+if ($dies -ge 2) {
+    # Our threads and the driver's on the die the game uses least, with 6 list translators (after KyleS98/
+    # VIctory-Neo's own-CPUs switch; measured on a Ryzen 9 5950X).
+    $set.LONGROAD_OTHER_LLC = '1'; $set.LONGROAD_THIN_THREADS = '6'
+    $cpuWhy = "$dies dies: longroad's threads on the second"
+} else {
+    $cpuWhy = if ($dies -eq 1) { 'one die: threads left as they are' } else { 'layout unknown: threads left as they are' }
+}
+if ($rt) {
+    # Hardware ray tracing (DXR 1.1): the game's own ray-traced light, no stand-in ambient light.
+    $set.LONGROAD_HW_RT = '1'; $set.LONGROAD_AMBIENT = '0'
+}
+foreach ($k in $More.Keys) { $set[$k] = $More[$k] }
+if ($ramGb -lt 24) { $notes.Add("$ramGb GB of RAM: the game itself uses 25-30 GB here; expect paging. Close other programs.") }
+elseif ($ramGb -lt 32) { $notes.Add("$ramGb GB of RAM: close other programs first (the game uses 25-30 GB).") }
+
+# ---- What it found and what it will do -------------------------------------------------------------------------
+$res = if ($Output -eq '4K') { '4k' } else { '1440' }
+$scene = if ($Console -eq 'SeriesS') { 'Series S' } elseif ($Output -eq '4K') { '3840x2160 output' } else { '2560x1440' }
+Write-Host ''
+Write-Host '  longroad' -ForegroundColor Cyan
+Write-Host ''
+Say 'Graphics card' ("$cardName" + $(if ($vramGb -gt 0) { ", $vramGb GB" } else { '' }) + " ($vendorName, $gpuWhy)")
+Say 'Processor' "$cpuName ($cores cores, $cpuWhy)"
+Say 'Memory' "$ramGb GB"
+Say 'Game' $Exe
+Write-Host ''
+Say 'Ray tracing' $(if ($rt) { 'ON (DXR 1.1 hardware)' } else { 'off (stand-in light)' }) $(if ($rt) { 'Green' } else { 'Gray' })
+Say 'Console' "$Console, $scene ($consoleWhy)"
+Say 'Upscaler' $(if ($Dlss -eq 'Off') { "the game's own ($dlssWhy)" } else { "DLSS $Dlss ($dlssWhy)" })
+Say 'Frame gen' $fgWhat
+Say 'Frame cap' "$Fps fps"
+Say 'Textures' $memoryWhy
+if ($Lab) { Say 'Lab rule' '3840x2160 output, 2560x1440 scene, no frame generation' 'Green' }
+if ($Preload) { Say 'Warm-up' 'first, in a window with its progress' }
+if (Test-Path (Join-Path $repo 'longroad-settings.txt')) { Say 'F1 menu' 'your saved F1 choices apply on top (longroad-settings.txt)' }
+foreach ($n in $notes) { Write-Host "  ! $n" -ForegroundColor Yellow }
+Write-Host ''
+if ($Check) { Write-Host '  (-Check: nothing started)'; Write-Host ''; exit 0 }
+
+# ---- Build if needed, then start --------------------------------------------------------------------------------
+if (-not (Test-Path $longroad)) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        Stop-With @('No build yet, and no Rust found. Install Rust (https://rustup.rs), then start this again.')
+    }
+    Write-Host '  Building longroad (several minutes the first time) ...' -ForegroundColor Cyan
+    Push-Location $repo
+    try {
+        if ($Build -eq 'diag') { cargo build --locked --profile diag -p longroad --features 'diagnostics,mimalloc' }
+        else { cargo build --release --locked -p longroad --features mimalloc }
+    } finally { Pop-Location }
+    if (-not (Test-Path $longroad)) { Stop-With @('The build failed: see the messages above.') }
+}
+if (-not $Preload) {
+    Write-Host '  The first start after a build or a driver update is slow for a few minutes while the driver' -ForegroundColor DarkGray
+    Write-Host '  compiles the game''s shaders. -Preload warms up first, in a window that shows how far it is.' -ForegroundColor DarkGray
+    Write-Host ''
+}
+$fgArgs = if ($FrameGen) { @{ FrameGen = $true; FrameGenX = 2; FgType = $fgType } } else { @{ NoFrameGenReady = $true } }
+& (Join-Path $PSScriptRoot 'launch.ps1') -Exe $Exe -Build $Build -Fps $Fps -More $set -Preload:$Preload `
+    -SeriesS:($Console -eq 'SeriesS') -Res $res -Dlss $Dlss.ToLower() @fgArgs

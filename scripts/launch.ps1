@@ -50,6 +50,8 @@ $repo = Split-Path $PSScriptRoot -Parent
 # The F1 menu's "PRELOAD SHADERS" restarts this with -Preload (and LONGROAD_PRELOAD=1, read here before the
 # switches below are cleared).
 $preload = $Preload -or $env:LONGROAD_PRELOAD -eq '1'
+# LONGROAD_PRELOAD_CONSOLE=1: the warm-up's lines in this window, not in a window of its own (for scripts).
+$preloadConsole = $env:LONGROAD_PRELOAD_CONSOLE -eq '1'
 # What the F1 menu saved: its own choices (LONGROAD_MENU_...) stand in for this script's options, and its
 # switches go over the settings below. An empty value unsets a switch.
 $menuFile = Join-Path $repo 'longroad-settings.txt'
@@ -182,8 +184,21 @@ $writer.WriteLine("# console=$console build=$Build preload=$preload switches: " 
 Write-Host "Log: $log"
 Push-Location $repo   # longroad.toml is read from here
 try {
-    if ($preload) {
-        # With this start's switches (the translations depend on them); its lines go to the log too.
+    if ($preload -and -not $preloadConsole) {
+        # The warm-up in a window of its own (scripts\preload-window.ps1): its stages, progress, time so far and
+        # time left. It inherits this start's switches (the translations depend on them) and writes its lines
+        # to a log of its own beside this one. Closed without "Start the game", the game is not started.
+        $began = Get-Date
+        $preloadLog = $log -replace '\.log$', '-preload.log'
+        Write-Host "Warming up in its own window (log: $preloadLog)."
+        $w = Start-Process powershell.exe -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA',
+            '-File', "`"$(Join-Path $PSScriptRoot 'preload-window.ps1')`"", '-Exe', "`"$longroad`"",
+            '-GameDir', "`"$([IO.Path]::GetDirectoryName($Exe))`"", '-Log', "`"$preloadLog`"")
+        $said = 'Warm-up window closed after {0:N1} min ({1}).' -f ((Get-Date) - $began).TotalMinutes, $(if ($w.ExitCode -eq 0) { 'starting the game' } else { 'game not started' })
+        $writer.WriteLine("# $said (lines: $preloadLog)"); Write-Host $said
+        if ($w.ExitCode -ne 0) { $writer.Dispose(); return }
+    } elseif ($preload) {
+        # LONGROAD_PRELOAD_CONSOLE=1: the warm-up's lines here instead, for scripts. Its lines go to the log too.
         Write-Host 'Preloading shaders before the game starts. This takes a while (see the lines below).'
         $began = Get-Date
         # (Split-Path -LiteralPath with -Parent: no such parameter set in Windows PowerShell 5.1.)
