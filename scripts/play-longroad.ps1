@@ -302,6 +302,26 @@ Say 'Frame cap' "$Fps fps"
 Say 'Textures' $memoryWhy
 if ($Lab) { Say 'Lab rule' '3840x2160 output, 2560x1440 scene, no frame generation' 'Green' }
 if ($Preload) { Say 'Warm-up' 'first, in a window with its progress' }
+# How the game starts again: the first start of a new longroad.exe restarts by itself after its warm-up, and the
+# F1 menu's SAVE AND RESTART starts it again. That restart went through launch.ps1 alone, which clears every
+# switch and knows nothing of the choices made here: a tester's RTX 5070 Ti came back from it without ray tracing
+# (2026-12-02). So it comes back through this script with the same switches. Left out: -Preload (the F1 menu's
+# PRELOAD SHADERS asks for it with LONGROAD_PRELOAD=1, which launch.ps1 reads) and -Check.
+$again = [System.Collections.Generic.List[string]]::new()
+$again.Add("-Exe '$($Exe -replace "'", "''")'")
+foreach ($k in $PSBoundParameters.Keys) {
+    if ($k -in 'Exe', 'Preload', 'Check') { continue }
+    $v = $PSBoundParameters[$k]
+    if ($v -is [System.Management.Automation.SwitchParameter]) { if ($v.IsPresent) { $again.Add("-$k") } }
+    elseif ($v -is [hashtable]) {
+        $pairs = $v.GetEnumerator() | ForEach-Object { "$($_.Key) = '$("$($_.Value)" -replace "'", "''")'" }
+        $again.Add("-$k @{ $($pairs -join '; ') }")
+    }
+    else { $again.Add("-$k '$("$v" -replace "'", "''")'") }
+}
+$set.LONGROAD_MENU_PLAY = $MyInvocation.MyCommand.Path
+$set.LONGROAD_MENU_ARGS = $again -join ' '
+Say 'Restarts' 'through this script, with the same choices (warm-up restart, F1 SAVE AND RESTART)'
 if (Test-Path (Join-Path $repo 'longroad-settings.txt')) { Say 'F1 menu' 'your saved F1 choices apply on top (longroad-settings.txt)' }
 foreach ($n in $notes) { Write-Host "  ! $n" -ForegroundColor Yellow }
 Write-Host ''

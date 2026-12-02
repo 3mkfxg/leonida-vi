@@ -235,6 +235,16 @@ $timer.Add_Tick({
     }
 })
 $timer.Start()
+# launch.ps1 starts this PowerShell hidden (no console window flashing up), and Windows then gives the first window
+# the process shows that same "hidden": the warm-up window ran unseen (2026-12-02, started from the launcher). Once it
+# is up it is shown again and brought to the front, which Windows takes as asked.
+if (-not ('LongroadShowWindow' -as [type])) {
+    Add-Type -Name LongroadShowWindow -Namespace '' -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int c); [DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr h); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);'
+}
+$form.Add_Shown({
+    if (-not [LongroadShowWindow]::IsWindowVisible($form.Handle)) { [void][LongroadShowWindow]::ShowWindow($form.Handle, 1) }
+    [void][LongroadShowWindow]::SetForegroundWindow($form.Handle)
+})
 [void]$form.ShowDialog()
 $timer.Stop()
 if ($logWriter) { $logWriter.Dispose() }

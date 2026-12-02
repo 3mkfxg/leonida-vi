@@ -156,8 +156,12 @@ $settings.LONGROAD_MENU_FRAMEGEN = if ($settings.LONGROAD_FRAMEGEN -eq '1' -or $
 $settings.LONGROAD_MENU_FG_TYPE = $FgType
 $settings.LONGROAD_MENU_FPS = [string]$fpsWanted
 $settings.LONGROAD_MENU_FILE = $menuFile
-$settings.LONGROAD_MENU_PLAY = $MyInvocation.MyCommand.Path
-$settings.LONGROAD_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })"
+# A launcher in front of this one (play-longroad.ps1) gives its own way back in -More, so a restart (the first
+# start's warm-up, the F1 menu's SAVE AND RESTART) keeps the choices it made for the card.
+if (-not $More.ContainsKey('LONGROAD_MENU_PLAY')) {
+    $settings.LONGROAD_MENU_PLAY = $MyInvocation.MyCommand.Path
+    $settings.LONGROAD_MENU_ARGS = "-Exe '$($Exe -replace "'", "''")' -Build $Build$(if ($FrameGenReady -and -not $NoFrameGenReady) { ' -FrameGenReady' })"
+}
 
 $longroad = Join-Path $repo "target\$Build\longroad.exe"
 if (-not (Test-Path $longroad)) {

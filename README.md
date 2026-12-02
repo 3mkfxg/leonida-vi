@@ -24,8 +24,31 @@ ray tracing off); ray tracing on AMD and Intel is new here, so reports are welco
 1. Copy `longroad.example.toml` to `longroad.toml` and set `game_dir` to your game's folder.
 2. NVIDIA only, for DLSS: double-click `Get-NVIDIA-DLSS.cmd` once (NVIDIA's own files, about 70 MB).
    AMD, for FSR 3 frame generation: `Get-AMD-FSR.cmd` once.
-3. Double-click `Play-Longroad.cmd`. It builds longroad the first time (a few minutes), looks at your PC, shows
-   what it picked and why, and starts the game.
+3. Double-click `Launcher.cmd` (or `Play-Longroad.cmd` to start straight away with the automatic choices). It
+   builds longroad the first time (a few minutes), looks at your PC, and starts the game.
+
+### The launcher
+
+`Launcher.cmd` opens a window with the build to play, what it found on your PC, the options, and **Play**:
+
+- **Builds**: this folder, and every git worktree of it. A second one is handy for comparing the latest pushed
+  code with your own changes: `git worktree add ..\longroad-pushed origin/main`. Each is labelled from git:
+  *Pushed build* when it matches GitHub, *Dev build* when it has changes not committed or commits not pushed. The
+  chosen build is brought up to date before it starts (`cargo build`, a few seconds when nothing changed), and
+  **Update** brings a build without changes of its own up to the latest on GitHub.
+- **Shared** by every build: your `longroad.toml` (from this folder) and NVIDIA's/AMD's files. **Each build has
+  its own cache** (under `cache_dir`), and one again for a card of another maker, so switching never throws away
+  the other's warm-up.
+- **Options**: ray tracing, output size, DLSS, frame generation, frame cap, warm up first, the diagnostics build
+  ("Record performance"), the Lab's rule, and a timer that closes the game after a set time.
+- **Check** shows what longroad finds and would do; **Logs** opens the log folder; **Settings** opens
+  `longroad.toml`.
+
+Your choices are kept in `%LOCALAPPDATA%\longroad\launcher.json`. Optional: an icon of your own as
+`%LOCALAPPDATA%\longroad\launcher.ico`, and a Discord status card with `%LOCALAPPDATA%\longroad\discord.json`
+(see `scripts\discord-presence.ps1`).
+
+### Starting from a console
 
 `Play-Longroad.cmd -Check` only shows what it found and would do. The same switches work on
 `.\scripts\play-longroad.ps1`:
