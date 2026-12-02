@@ -34,6 +34,23 @@ mod rayquery;
 #[path = "halves.rs"]
 mod halves;
 
+/// `LONGROAD_QUAD_GUARD=1`: a pixel program's DPP quad reads give 0 from a
+/// quad neighbour that did not run the block ([`Lower::quad_read_guarded`]);
+/// `=2` guards its `ds_swizzle` quad reads too. Off by default; part of the
+/// shader key (every `LONGROAD_` switch read here is). Ported (2026-12-02)
+/// from lobomfz/VIctory-xmem 0bab2206 (`VICTORY_QUAD_GUARD`, GPL-3.0), tried
+/// against the bright triangle edges seen on vehicle glass ("spiders on the
+/// geometry": a tester's RTX 5070 Ti and the RTX 5080 here).
+fn quad_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LONGROAD_QUAD_GUARD").is_some_and(|v| v == "1" || v == "2"))
+}
+
+fn quad_guard_swizzle_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LONGROAD_QUAD_GUARD").is_some_and(|v| v == "2"))
+}
+
 /// Wave64-to-wave32 control-flow uniformity, barrier safety, and lane-uniform analysis.
 #[path = "wave32.rs"]
 mod wave32;
@@ -5334,6 +5351,30 @@ impl<'a> Lower<'a> {
         quad && self.s.pixel && super::pixel_quad_reads()
     }
 
+    /// [`Lower::quad_read`], with 0 from a quad neighbour that did not run
+    /// this block (`LONGROAD_QUAD_GUARD`). A DPP `quad_perm` read with `fi:1`
+    /// fetches a neighbour's register even outside EXEC: on the console it then
+    /// holds what it last held, 0 for a sum it never added to; on the host a
+    /// lane that did not take the branch has no defined value, so quad sums
+    /// take in noise. A second read of the value XORed with a fixed marker
+    /// tells: where the pair does not match, the neighbour's value is not this
+    /// block's, and 0 is taken (after lobomfz/VIctory-xmem 0bab2206).
+    fn quad_read_guarded(&mut self, x: V, lanes: [u8; 4]) -> V {
+        let r = self.quad_read(x, lanes);
+        if !self.s.pixel || !quad_guard_on() || lanes == [0, 1, 2, 3] {
+            return r;
+        }
+        let c = self.cur;
+        let magic = self.s.m.i32(0x5AC3_1F27);
+        let marked = self.s.m.bin(c, Bin::Xor, x, magic);
+        let other = self.quad_read(marked, lanes);
+        let c = self.cur;
+        let expect = self.s.m.bin(c, Bin::Xor, r, magic);
+        let ran = self.s.m.cmp(c, pred::EQ, other, expect);
+        let zero = self.s.m.i32(0);
+        self.s.m.select(c, ran, r, zero)
+    }
+
     /// `x` of the lane of this lane's quad that `lanes` names for each of
     /// the quad's four, by the host's quad operations.
     fn quad_read(&mut self, x: V, lanes: [u8; 4]) -> V {
@@ -5728,7 +5769,7 @@ impl<'a> Lower<'a> {
                 } else {
                     [0, 1, 2, 3].map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
                 };
-                self.quad_read(x, lanes)
+                if quad_guard_swizzle_on() { self.quad_read_guarded(x, lanes) } else { self.quad_read(x, lanes) }
             } else {
                 self.safe_read_lane(x, src)
             };
@@ -8756,7 +8797,7 @@ impl<'a> Lower<'a> {
             && self.helpers_read(quad)
         {
             (
-                self.quad_read(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8)),
+                self.quad_read_guarded(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8)),
                 None,
             )
         } else {
