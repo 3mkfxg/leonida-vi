@@ -291,11 +291,29 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
+/// Back lists nobody uses, and how many of them hold a host list
+/// (`super::pool_counts`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn backs_held() -> (usize, usize) {
+    let backs = held(&BACKS);
+    // SAFETY: lists of ours nobody uses while they are in the pool, which is
+    // held locked.
+    let holding = backs.iter().filter(|&&b| unsafe { (*(b as *const List)).host.is_some() }).count();
+    (backs.len(), holding)
+}
+
 /// A list of ours, closed.
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
-        unsafe { (*(back as *mut List)).kind = kind };
+        let list = unsafe { &mut *(back as *mut List) };
+        list.kind = kind;
+        if list.host.is_none() {
+            // Its host list went with its last submission
+            // (`super::lazy_backs`): another, as the submission would have
+            // left it.
+            list.host = super::fresh_left_open();
+        }
         return back as This;
     }
     let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();

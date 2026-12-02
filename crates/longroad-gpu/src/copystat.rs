@@ -883,6 +883,14 @@ fn log_memory() {
     // What the line above leaves open: what is alive of the buffers "made
     // so far", what the windows hold and what holds them, and what our own
     // code has allocated.
+    #[cfg(windows)]
+    {
+        let [idle, backs, holding] = crate::list::pool_counts();
+        tracing::info!(
+            "memory, host lists waiting: {idle} idle (reset, ready to record); {backs} back lists of thin recordings          nobody uses, {holding} of them holding a host list (LONGROAD_LAZY_BACKS={})",
+            u8::from(crate::list::lazy_backs())
+        );
+    }
     let alive: Vec<u64> = crate::host::ALIVE.iter().map(|a| a.load(Relaxed)).collect();
     let window = crate::shadow::window_use();
     let views = crate::descriptor::views_kept();

@@ -745,6 +745,14 @@ impl Module {
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
+            // A size query stays where the lowering put it: AMD's D3D12
+            // compiler (amdxc64 32.0.32029.2010, RDNA4) crashes making the
+            // pipeline of some compute programs when one `getDimensions`
+            // serves the uses of another below it (29 of the title's
+            // `CS_RaytracingResolve` programs; RDNA2 makes them either way).
+            // Found by VIctory AMD (2b88c2e8, GPL-3.0); an AMD player's
+            // preload ended pipeline processes with 0xc0000005 (2026-12-02).
+            Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.getDimensions" => return None,
             Op::Call(f, args) => Key::Call(*f, args.clone()),
             Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
             Op::Load(p) => Key::Load(*p),

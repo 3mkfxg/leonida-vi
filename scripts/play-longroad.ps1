@@ -258,10 +258,19 @@ $set = @{
     LONGROAD_WATER_LOCAL_PLAIN = '1'
 }
 $memoryWhy = ''
+# Slot eviction on every card, as `longroad play` has it: textures left unused are given back when the card is full
+# (it weighs the card's use less the texture blocks' free bytes). It cannot take textures that shaders pick by index,
+# nearly all of this title's (batch 3: 27,121 of 27,135 idle textures), so on its own it does not end black textures
+# on a full card; it was off on big cards over a stall that was never reproduced (fps the same on and off).
+$set.LONGROAD_SLOT_EVICT = '1'
+# Windows outside buffers in card memory the CPU maps (while a fifth of the budget is free), and back lists of thin
+# recordings take a host list only when a recording begins, with at most 192 kept idle: 2.3-2.8 GB less of the PC's
+# memory, the same speed, and on a full card no more of its memory (batches 4-6, 2026-12-02).
+$set.LONGROAD_WINDOWS_BAR_MB = '4096'; $set.LONGROAD_LAZY_BACKS = '1'; $set.LONGROAD_LIST_POOL_MOST = '192'
 if ($vramGb -gt 12.5) {
-    # Texture streaming for cards over 12 GB, no slot eviction (pop-in over freezes).
+    # Texture streaming for cards over 12 GB.
     $set.LONGROAD_TEXSPK_PASS_MS = '16'; $set.LONGROAD_TEXTURE_CATCHUP = '1'; $set.LONGROAD_TEXTURE_STAGE_MS = '24'
-    $set.LONGROAD_TEXTURE_ROOM_PERCENT = '90'; $set.LONGROAD_SLOT_EVICT = '0'
+    $set.LONGROAD_TEXTURE_ROOM_PERCENT = '90'
     $memoryWhy = 'textures kept on the card (over 12 GB)'
 } else {
     $memoryWhy = 'lighter memory handling (12 GB or less)'

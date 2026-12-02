@@ -137,7 +137,11 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
-    // View memory: known from the runtime without asking Windows.
+    // View memory: known from the runtime without asking Windows. In place
+    // if its views follow one committed section in order (`LONGROAD_POOL_COMMIT`).
+    if let Some((section, offset)) = linear(start as usize, len as usize) {
+        return place_in_section(section, offset, start, len, window);
+    }
     if cover(start as usize, len as usize) != Cover::None {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -161,6 +165,95 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         Err(Some(e)) => {
             if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "title memory not opened in place: a copy instead");
+            }
+            None
+        }
+    }
+}
+
+/// The size from which the driver refuses a committed section as a heap
+/// (E_INVALIDARG): 4,095 MiB open, 4,096 MiB do not (RTX 5080, 2026-12-02,
+/// `examples/section_heap.rs`). The title's page pool is one section of
+/// 6.1 GiB unless `LONGROAD_SECTION_MB` cuts it.
+const MOST_SECTION: u64 = 4 << 30;
+
+/// Committed sections of the title's physical pages opened as host heaps,
+/// by handle, when first placed in ([`section_heap`]); `None`: refused, not
+/// asked again. A placed buffer holds its heap: one forgotten here (the
+/// handle let go or given out again) stays while buffers in it do.
+static SECTION_HEAPS: std::sync::Mutex<BTreeMap<usize, Option<ID3D12Heap>>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Since the start: windows and title buffers placed in a section, and their
+/// bytes (also counted in [`STATS`]).
+static IN_SECTIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `LONGROAD_SECTION_HEAPS=1`: committed sections are opened as host heaps
+/// (`OpenExistingHeapFromFileMapping`); off by default, and needed besides
+/// `LONGROAD_POOL_COMMIT=1`. On the RTX 5080's driver of 2026-12-02 the
+/// commit of every section opened so stays charged to the PC after the
+/// process ends, until a restart: +1,016 MB for each probe of 1024 MiB,
+/// placed buffer or not (examples\section_heap.rs; a section never opened,
+/// and private memory opened by address, leave nothing). Batch 3's runs
+/// had lost 13 GB of the PC's commit to it.
+fn section_heaps_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LONGROAD_SECTION_HEAPS"))
+}
+
+/// The heap of committed section `section` (opening it locks nothing:
+/// the probe's 256 MiB in 0.2 ms, no working set), or `None` if the
+/// section is reserved, unknown, or refused.
+fn section_heap(device: &ID3D12Device, section: usize) -> Option<ID3D12Heap> {
+    if !section_heaps_on() || !views().sections.get(&section).is_some_and(|s| s.1 && s.0 < MOST_SECTION) {
+        return None;
+    }
+    let mut heaps = SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(heap) = heaps.get(&section) {
+        return heap.clone();
+    }
+    let opened = open(device, From::Section(section));
+    match &opened {
+        Ok(_) => tracing::info!(
+            section = format_args!("{section:#x}"),
+            "title memory in place: a section of physical pages opened as a host heap"
+        ),
+        Err(e) => tracing::warn!(
+            section = format_args!("{section:#x}"),
+            error = %e,
+            "title memory in place: a committed section refused as a host heap"
+        ),
+    }
+    let heap = opened.ok();
+    heaps.insert(section, heap.clone());
+    heap
+}
+
+/// Title memory `[start, start + len)` whose views follow `section` in
+/// order from `offset` ([`linear`]) as a buffer placed in the section's
+/// heap. Nothing is locked, so [`most`] does not apply.
+fn place_in_section(section: usize, offset: u64, start: u64, len: u64, window: bool) -> Option<Placed> {
+    let host = crate::host::host()?;
+    let Some(heap) = section_heap(&host.device, section) else {
+        STATS[4].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    let at = offset & !(K64 as u64 - 1);
+    let bias = offset - at;
+    let bytes = (offset + len.max(1)).next_multiple_of(K64 as u64) - at;
+    match place(&host.device, &heap, at, bytes) {
+        Ok(buffer) => {
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
+            let slot = if window { 0 } else { 2 };
+            STATS[slot].fetch_add(1, Ordering::Relaxed);
+            STATS[slot + 1].fetch_add(len, Ordering::Relaxed);
+            IN_SECTIONS[0].fetch_add(1, Ordering::Relaxed);
+            IN_SECTIONS[1].fetch_add(len, Ordering::Relaxed);
+            Some(Placed { buffer, heap, gpu, bias })
+        }
+        Err(e) => {
+            if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(start = format_args!("{start:#x}"), len, error = %e, "title memory not placed in its section: a copy instead");
             }
             None
         }
@@ -209,7 +302,7 @@ fn say() {
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     tracing::info!(
         "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
-         {} refused by the host, {} over LONGROAD_INPLACE_MB; {} let go because their memory changed",
+         {} refused by the host, {} over LONGROAD_INPLACE_MB; {} let go because their memory changed; placed in sections of physical          pages since the start (LONGROAD_POOL_COMMIT): {} of {} MB",
         s[0],
         s[1] >> 20,
         s[2],
@@ -217,7 +310,9 @@ fn say() {
         s[4],
         s[5],
         s[6],
-        s[7]
+        s[7],
+        IN_SECTIONS[0].load(Ordering::Relaxed),
+        IN_SECTIONS[1].load(Ordering::Relaxed) >> 20
     );
 }
 
@@ -320,11 +415,13 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.remove(&section);
     v.sections.insert(section, (bytes, committed));
+    SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).remove(&section);
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    SECTION_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).remove(&section);
     let whole = {
         views_mut().whole.remove(&section)
     };
@@ -408,6 +505,34 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
         }
     }
     out
+}
+
+/// The 64 KiB pages at other addresses that show a page of `[start, end)`,
+/// however many views show it (unlike [`shown_elsewhere`]); `None` if they are
+/// more than `most`. (From mandy 1d22590b, `LONGROAD_COPY_SCOPED`.)
+pub(crate) fn shown_anywhere_else(start: usize, end: usize, most: usize) -> Option<Vec<usize>> {
+    let v = views();
+    let mut out = Vec::new();
+    if start >= end || v.pages_twice == 0 {
+        return Some(out);
+    }
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                continue;
+            };
+            if shown.len() < 2 {
+                continue;
+            }
+            if out.len() + shown.len() - 1 > most {
+                return None;
+            }
+            out.extend(shown.iter().copied().filter(|&at| at != page));
+        }
+    }
+    Some(out)
 }
 
 /// The address of the 64 KiB page shown at `page` in every title view that
@@ -534,6 +659,45 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
+}
+
+/// The section, and the offset in it of `at`, if every view in `[at, at +
+/// len)` shows that section at the offset its address says, the range
+/// lying inside the section: one run of it, perhaps with pages the title
+/// has not mapped between (2.5 GB of 3.5 GB of windows outside buffers
+/// were view memory with such holes in run inplace-1: a window is 4 MiB
+/// however little of it the title maps). A buffer placed there shows the
+/// title's bytes wherever it maps pages, and other pages of the section in
+/// the holes, which nothing reads (an ask reads what the title mapped;
+/// what it maps there later lets the window go, [`title_memory_freeing`]).
+/// `None` if no view is in the range, or one is of another section or
+/// place.
+pub(crate) fn linear(at: usize, len: usize) -> Option<(usize, u64)> {
+    let v = views();
+    linear_in(&v.views, &v.sections, at, len)
+}
+
+fn linear_in(
+    views: &BTreeMap<usize, (usize, usize, u64)>,
+    sections: &BTreeMap<usize, (u64, bool)>,
+    at: usize,
+    len: usize,
+) -> Option<(usize, u64)> {
+    let end = at.checked_add(len.max(1))?;
+    let first = views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at);
+    let mut found: Option<(usize, i128)> = None;
+    for (&base, &(_, section, offset)) in first.into_iter().chain(views.range(at + 1..end)) {
+        // Where `at` would be in the section if this view is in order.
+        let here = offset as i128 - (base as i128 - at as i128);
+        match found {
+            None => found = Some((section, here)),
+            Some((s, o)) if s == section && o == here => {}
+            Some(_) => return None,
+        }
+    }
+    let (section, offset) = found?;
+    let bytes = sections.get(&section)?.0 as i128;
+    (offset >= 0 && offset + len as i128 <= bytes).then_some((section, offset as u64))
 }
 
 /// The whole stretch of views around `[at, at + len)` that follow one
@@ -877,7 +1041,11 @@ pub(crate) fn probe(device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>
     // address used lies inside it.
     unsafe {
         private(&mut p, &mut rig);
-        section(&mut p, &mut rig);
+        if section_heaps_on() {
+            section(&mut p, &mut rig);
+        } else {
+            p.lines.push("sections opened as heaps: not tried (each leaks its commit until a restart; LONGROAD_SECTION_HEAPS=1 tries)".to_owned());
+        }
         if mb > 0 {
             cost(&mut p, &mut rig, memory, mb);
         }
@@ -1072,7 +1240,12 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
             mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
         }
         let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, (bytes as u64 >> 32) as u32, bytes as u32, std::ptr::null());
+        // A section opened as a heap leaks its commit until a restart ([`section_heaps_on`]).
+        let handle = if section_heaps_on() {
+            mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, (bytes as u64 >> 32) as u32, bytes as u32, std::ptr::null())
+        } else {
+            std::ptr::null_mut()
+        };
         if !handle.is_null() {
             let (set, account, started) = (working_set_mb(), shared(), std::time::Instant::now());
             let opened = open(&rig.device, From::Section(handle as usize));
@@ -1119,19 +1292,24 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
 
 /// Counts and bytes by kind, in the order of [`KINDS`].
 #[derive(Default, Clone, Copy)]
-struct Tally([(u64, u64); 6]);
+struct Tally([(u64, u64); 7]);
 
-const KINDS: [&str; 6] = [
+const KINDS: [&str; 7] = [
     "private, committed whole (a part can be opened)",
     "view memory, one run of a section (one placed buffer)",
     "view memory, scattered pages",
     "view memory with unmapped pages",
     "private but not committed whole, or guarded",
     "other",
+    "view memory, one section in order with pages not mapped between (one placed buffer)",
 ];
 
 fn kind_of(at: usize, len: usize, known: &mut Vec<(usize, usize)>) -> usize {
-    match cover(at, len) {
+    let cover = cover(at, len);
+    if !matches!(cover, Cover::Run(..)) && linear(at, len).is_some() {
+        return 6;
+    }
+    match cover {
         Cover::Run(..) => return 1,
         Cover::Scattered => return 2,
         Cover::Holes => return 3,
@@ -1202,7 +1380,13 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         lines.push(format!(
             "census, a section of {} MB, {}",
             bytes >> 20,
-            if committed { "committed: it can be opened as one heap" } else { "reserved: refused as a heap until it is made with SEC_COMMIT" }
+            if !committed {
+                "reserved: refused as a heap until it is made with SEC_COMMIT (LONGROAD_POOL_COMMIT=1)"
+            } else if bytes >= MOST_SECTION {
+                "committed, but 4 GiB or more: refused as a heap (LONGROAD_SECTION_MB cuts the pool smaller)"
+            } else {
+                "committed: it can be opened as one heap"
+            }
         ));
     }
     lines
@@ -1372,6 +1556,44 @@ pub(crate) mod tests {
         assert_eq!(cover_in(&views, at - K64, 2 * K64), Cover::None);
     }
 
+    /// In order with holes: every view in the range at the place in its
+    /// section that its address says, inside the section; a view from
+    /// elsewhere, another section, or a range past the section's ends is not.
+    #[test]
+    fn views_in_order_with_holes_are_one_placed_buffer() {
+        let k = K64 as u64;
+        let mut sections = BTreeMap::new();
+        sections.insert(9, (64 * k, true));
+        sections.insert(5, (64 * k, true));
+        let mut views = BTreeMap::new();
+        let at = 0x7_1000_0000usize;
+        views.insert(at + K64, (2 * K64, 9, 11 * k));
+        // A page not mapped, then the section goes on in order.
+        views.insert(at + 4 * K64, (K64, 9, 14 * k));
+        assert_eq!(linear_in(&views, &sections, at, 8 * K64), Some((9, 10 * k)));
+        assert_eq!(linear_in(&views, &sections, at + 2 * K64, 2 * K64), Some((9, 12 * k)));
+        // Nothing mapped in the range at all.
+        assert_eq!(linear_in(&views, &sections, at + 5 * K64, 2 * K64), None);
+        // A view from elsewhere in the section.
+        views.insert(at + 6 * K64, (K64, 9, 40 * k));
+        assert_eq!(linear_in(&views, &sections, at, 8 * K64), None);
+        assert_eq!(linear_in(&views, &sections, at, 6 * K64), Some((9, 10 * k)));
+        // Another section.
+        views.insert(at + 5 * K64, (K64, 5, 15 * k));
+        assert_eq!(linear_in(&views, &sections, at, 6 * K64), None);
+        // Before the section's start, past its end, or a section not known.
+        let low = 0x7_2000_0000usize;
+        views.insert(low + 2 * K64, (K64, 9, k));
+        assert_eq!(linear_in(&views, &sections, low, 4 * K64), None);
+        assert_eq!(linear_in(&views, &sections, low + K64, 4 * K64), Some((9, 0)));
+        let high = 0x7_3000_0000usize;
+        views.insert(high, (K64, 9, 62 * k));
+        assert_eq!(linear_in(&views, &sections, high, 2 * K64), Some((9, 62 * k)));
+        assert_eq!(linear_in(&views, &sections, high, 3 * K64), None);
+        views.insert(0x7_4000_0000usize, (K64, 77, 0));
+        assert_eq!(linear_in(&views, &sections, 0x7_4000_0000usize, K64), None);
+    }
+
     /// The stretch around a run: views on both sides that follow in memory
     /// and in the section, up to a view from elsewhere or a gap.
     #[test]
@@ -1464,9 +1686,12 @@ pub(crate) mod tests {
         }
         assert!(probe.part_reads, "the GPU reads private memory in place");
         assert!(probe.part_writes, "GPU writes land in private memory");
-        assert!(probe.section_reads && probe.section_writes, "a committed section in place");
-        assert!(probe.section_outlives_views, "the section's heap does not depend on views");
-        assert!(probe.reserved_section_refused, "a reserved section is refused");
+        // Sections are opened as heaps only with LONGROAD_SECTION_HEAPS=1 (each leaks its commit until a restart).
+        if section_heaps_on() {
+            assert!(probe.section_reads && probe.section_writes, "a committed section in place");
+            assert!(probe.section_outlives_views, "the section's heap does not depend on views");
+            assert!(probe.reserved_section_refused, "a reserved section is refused");
+        }
     }
 
     /// Stage 1's own call on the software adapter: a title buffer that

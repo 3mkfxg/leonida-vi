@@ -93,9 +93,54 @@ pub(crate) fn order() -> Vec<u8> {
 /// made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
     if on() {
+        // The list as it is now: these are made first, in this order, so
+        // their places in the driver's table are the same in every process
+        // that starts with the same list (it only grows at its end).
+        let listed: Vec<Words> = DIR
+            .get()
+            .and_then(|d| std::fs::read_to_string(d.join(FILE)).ok())
+            .map(|text| {
+                let mut seen = HashSet::new();
+                text.lines().filter_map(parse).filter(|w| seen.insert(*w)).collect()
+            })
+            .unwrap_or_default();
         let made = sync(device, &[]);
+        let _ = PRIMED.set(listed);
         tracing::info!(samplers = made, "static samplers made in the order of the cache's list");
     }
+}
+
+/// The samplers [`prime`] made, in the order made (their places).
+static PRIMED: OnceLock<Vec<Words>> = OnceLock::new();
+
+/// If every one of `samplers` was made by [`prime`]: what fixes their places
+/// in the driver's table, for a pipeline's name in the library (the list up
+/// to the last of them, and where each of them is in it). Such a pipeline
+/// reads through the same samplers in every process whose list begins the
+/// same, which its name then says. `None` otherwise, or with no samplers.
+pub(crate) fn primed_places(samplers: &[StaticSampler], aniso_point_mip_supported: bool) -> Option<Vec<u8>> {
+    places_in(PRIMED.get()?, samplers, aniso_point_mip_supported)
+}
+
+/// [`primed_places`] with `primed` made first, in that order.
+fn places_in(primed: &[Words], samplers: &[StaticSampler], aniso_point_mip_supported: bool) -> Option<Vec<u8>> {
+    if samplers.is_empty() {
+        return None;
+    }
+    let places: Vec<usize> = samplers
+        .iter()
+        .map(|s| primed.iter().position(|w| *w == words(s, aniso_point_mip_supported)))
+        .collect::<Option<_>>()?;
+    let last = *places.iter().max()?;
+    let mut key = b"static sampler places\n".to_vec();
+    for w in &primed[..=last] {
+        key.extend(line(w).bytes());
+        key.push(b'\n');
+    }
+    for p in places {
+        key.extend((p as u32).to_le_bytes());
+    }
+    Some(key)
 }
 
 /// A shader with these static samplers is about to get a pipeline, or was
@@ -132,6 +177,7 @@ fn aniso_point_mip(device: &ID3D12Device) -> bool {
         }
         .is_ok()
             && options.AnisoFilterWithPointMipSupported.as_bool()
+            && crate::sampler::aniso_point_mip_allowed()
     })
 }
 
@@ -275,6 +321,33 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pipeline's samplers all made first: their places name it, and the
+    /// list up to the last of them; one that was not: no name of that kind.
+    /// The same samplers in a list that begins otherwise: another name.
+    #[test]
+    fn places_name_the_samplers_made_first() {
+        let sampler = |filter: u32, max_lod: f32| StaticSampler {
+            filter,
+            address: [3, 3, 3],
+            mip_lod_bias: 0.0,
+            max_anisotropy: 1,
+            comparison: 1,
+            border: 0,
+            min_lod: 0.0,
+            max_lod,
+        };
+        let (a, b, c) = (sampler(0x15, 13.0), sampler(0x0, 13.0), sampler(0x15, 1.0));
+        let list: Vec<Words> = [a, b, c].iter().map(|s| words(s, false)).collect();
+        let ab = places_in(&list, &[a, b], false).expect("all made first");
+        let ba = places_in(&list, &[b, a], false).expect("all made first");
+        assert_ne!(ab, ba, "the order of a root signature's samplers is part of it");
+        assert_eq!(places_in(&list[..2], &[a, b], false), Some(ab.clone()), "what comes after them does not count");
+        assert_eq!(places_in(&list[..2], &[c], false), None, "not made first");
+        assert_eq!(places_in(&list, &[], false), None);
+        let other: Vec<Words> = [b, a, c].iter().map(|s| words(s, false)).collect();
+        assert_ne!(places_in(&other, &[a, b], false), Some(ab), "another list's places");
+    }
 
     #[test]
     fn a_line_reads_back_as_its_sampler() {

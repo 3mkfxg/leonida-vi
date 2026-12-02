@@ -428,6 +428,46 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
+/// `LONGROAD_TEXTURE_BLOCKS_PRIORITY=minimum|low|normal|high`: the residency
+/// priority of each block of texture memory (unset: none is given, the
+/// system's normal). Over the card's budget the system moves the lowest first
+/// to the PC's memory, where the card still reads them (slower) instead of
+/// what each frame writes. For textures shaders pick by index, which nothing
+/// can let go without their slots showing nothing (black: a player's 16 GB
+/// card at 4K, 2026-12-02; slot eviction took 1 of 27,135 idle-looking
+/// textures under a capped budget): with a higher room line
+/// (`LONGROAD_TEXTURE_ROOM_PERCENT`), new textures are made rather than
+/// waiting, and the overflow lands in the PC's memory.
+fn block_priority() -> Option<D3D12_RESIDENCY_PRIORITY> {
+    static P: std::sync::OnceLock<Option<D3D12_RESIDENCY_PRIORITY>> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        let v = std::env::var("LONGROAD_TEXTURE_BLOCKS_PRIORITY").ok()?;
+        let p = match v.trim() {
+            "minimum" => D3D12_RESIDENCY_PRIORITY_MINIMUM,
+            "low" => D3D12_RESIDENCY_PRIORITY_LOW,
+            "normal" => D3D12_RESIDENCY_PRIORITY_NORMAL,
+            "high" => D3D12_RESIDENCY_PRIORITY_HIGH,
+            other => {
+                tracing::warn!(value = other, "LONGROAD_TEXTURE_BLOCKS_PRIORITY: not minimum, low, normal or high; not set");
+                return None;
+            }
+        };
+        tracing::info!(priority = v.trim(), "texture blocks made with this residency priority (LONGROAD_TEXTURE_BLOCKS_PRIORITY)");
+        Some(p)
+    })
+}
+
+fn set_priority(device: &ID3D12Device, heap: &ID3D12Heap, priority: D3D12_RESIDENCY_PRIORITY) {
+    let set = device.cast::<ID3D12Device1>().and_then(|d| {
+        let pageable: ID3D12Pageable = heap.cast()?;
+        // SAFETY: one live pageable object and its priority.
+        unsafe { d.SetResidencyPriority(1, &Some(pageable), &priority) }
+    });
+    if let Err(e) = set {
+        tracing::warn!(error = %e, "a block of texture memory: its residency priority not set");
+    }
+}
+
 /// Bytes of the texture blocks no texture holds and no piece lies resting
 /// in: the card's memory in use by us that new textures take first. Resting
 /// pieces are not counted: they are free only once each has rested ([`REST`]),
@@ -876,6 +916,9 @@ pub(crate) unsafe fn texture(
         {
             tracing::warn!(error = %e, "a block of texture memory is not resident");
             return None;
+        }
+        if let (Some(h), Some(priority)) = (&heap, block_priority()) {
+            set_priority(device, h, priority);
         }
         heap
     })?;

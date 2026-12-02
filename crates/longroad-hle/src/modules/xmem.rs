@@ -47,6 +47,23 @@ pub(crate) fn on_wine() -> bool {
     *WINE
 }
 
+/// Whether the title's physical pages are sections committed whole
+/// (`LONGROAD_POOL_COMMIT=1`; under Wine always, see
+/// [`XMemAllocatePhysicalPages`]), not reserved and committed as views show
+/// them. Only a committed section can be opened as a host heap
+/// (`OpenExistingHeapFromFileMapping` refuses a reserved one), and an opened
+/// section is title memory the card reads with no copy between
+/// (`longroad_gpu`'s `inplace`, `LONGROAD_INPLACE`). The title maps all its
+/// pages within the first minute (14.6 GB of views of the 6.1 GiB in run
+/// inplace-1), so committing them at once takes no more of the PC's commit
+/// in play, only sooner; if the host cannot (error 1450), that section is
+/// reserved as without the switch.
+fn pool_commit() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| on_wine() || std::env::var_os("LONGROAD_POOL_COMMIT").is_some_and(|v| v == "1"));
+    *ON
+}
+
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
@@ -403,6 +420,8 @@ const PAGE: usize = 64 << 10;
 struct Section {
     handle: HANDLE,
     pages: usize,
+    /// Made committed whole ([`pool_commit`]): nothing to commit page by page.
+    whole: bool,
     /// A view of the whole section, kept ([`Section::window`]); 0 if the
     /// host gave none.
     window: std::sync::OnceLock<usize>,
@@ -447,7 +466,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            if !commit(base + page * PAGE, run * PAGE, self.whole) {
                 return None;
             }
             for p in page..page + run {
@@ -475,7 +494,7 @@ impl Section {
         if lean() && done() {
             return true;
         }
-        if !counted(Call::Commit, || commit(base, len)) {
+        if !counted(Call::Commit, || commit(base, len, self.whole)) {
             return false;
         }
         for p in pages {
@@ -805,21 +824,35 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     for first in (0..n).step_by(per) {
         let here = per.min(n - first);
         let size = here * PAGE;
-        // SAFETY: plain section creation.
-        let handle = unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                // Under Wine a committed section is a sparse file, free until
-                // touched, and committing a reserved one page by page costs a
-                // wineserver request each that scans every range committed so
-                // far: commit it whole there.
-                PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-                (size as u64 >> 32) as u32,
-                size as u32,
-                std::ptr::null(),
-            )
+        let make = |kind: u32| {
+            // SAFETY: plain section creation.
+            unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE | kind,
+                    (size as u64 >> 32) as u32,
+                    size as u32,
+                    std::ptr::null(),
+                )
+            }
         };
+        // Under Wine a committed section is a sparse file, free until
+        // touched, and committing a reserved one page by page costs a
+        // wineserver request each that scans every range committed so far:
+        // commit it whole there. Elsewhere only if asked ([`pool_commit`]),
+        // and reserved after all if the host cannot commit it now.
+        let mut whole = pool_commit();
+        let mut handle = make(if whole { SEC_COMMIT } else { SEC_RESERVE });
+        if handle.is_null() && whole && !on_wine() {
+            tracing::warn!(
+                size,
+                error = %std::io::Error::last_os_error(),
+                "LONGROAD_POOL_COMMIT: a section of physical pages could not be committed whole; reserved instead"
+            );
+            whole = false;
+            handle = make(SEC_RESERVE);
+        }
         if handle.is_null() {
             // (Read before the sections made so far close, with `sections`.)
             let error = std::io::Error::last_os_error();
@@ -831,6 +864,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         sections.push(Arc::new(Section {
             handle,
             pages: here,
+            whole,
             window: std::sync::OnceLock::new(),
             committed: (0..here.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
         }));
@@ -844,7 +878,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     for section in &sections {
-        longroad_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, on_wine());
+        longroad_gpu::title_memory_section(section.handle as usize, (section.pages * PAGE) as u64, section.whole);
     }
     let mut table = page_table_mut();
     let Some(first) = table.take(n) else {
@@ -919,7 +953,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !commit(at.Value as usize, len, slice.section.whole) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -2145,9 +2179,9 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
-fn commit(base: usize, len: usize) -> bool {
-    if on_wine() {
-        return true; // sections are committed whole there
+fn commit(base: usize, len: usize, whole: bool) -> bool {
+    if whole {
+        return true; // the section is committed whole ([`pool_commit`])
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {

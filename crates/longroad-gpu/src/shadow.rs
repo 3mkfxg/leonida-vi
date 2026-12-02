@@ -592,6 +592,35 @@ fn windows_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("LONGROAD_WINDOWS_OWN").is_some_and(|v| v == "1"))
 }
 
+/// Whether a window of `size` bytes made now would get a side in the
+/// card's own memory ([`window_room_for`], whose checks these are, without
+/// taking the room). Such a window is not put in place (`crate::inplace`):
+/// shaders read its card side, and in place they would read the title's
+/// memory over the bus at every draw. Run inplace-1 put 81 windows of the
+/// title's own allocator in place (376 MB, all made in the first minute,
+/// while the card had room for their sides): 6 fps, the card 120 ms a
+/// frame, against 20 fps. The
+/// windows past the card's room are read over the bus today all the same,
+/// from their CPU's side: in place they need none.
+fn window_card_likely(size: u64) -> bool {
+    let most = window_card_most();
+    if most == 0 || !cards() {
+        return false;
+    }
+    let Some(host) = host() else {
+        return false;
+    };
+    if !host.card_ready() {
+        return false;
+    }
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 10 * 8
+    {
+        return false;
+    }
+    WINDOW_CARD_BYTES.load(Ordering::Relaxed) + size <= most
+}
+
 /// [`window_card_for`] in the card's own memory.
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     let most = window_card_most();
@@ -5876,7 +5905,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    if let Some(placed) = crate::port::place_for(start, len, true)
+        .or_else(|| if window_card_likely(len) { None } else { crate::inplace::place_for(start, len, true) })
+    {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());

@@ -461,6 +461,9 @@ impl HostPipeline {
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
+        // The title's static samplers of all the stages, for their places
+        // (`samplers::primed_places`).
+        let mut static_samplers: Vec<longroad_shader::emit::StaticSampler> = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
@@ -565,6 +568,7 @@ impl HostPipeline {
                 }
             }
             super::samplers::know(&t.static_samplers);
+            static_samplers.extend(t.static_samplers.iter().copied());
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip_supported) as i32),
@@ -592,8 +596,21 @@ impl HostPipeline {
             }
         };
         // Not from the library if it has static samplers (their places in the
-        // driver's table differ between runs: `library::with_static_samplers`).
-        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+        // driver's table differ between runs: `library::with_static_samplers`),
+        // unless all of them were made first at the device's making and so
+        // have the same places in every run that starts with the same list:
+        // their places are then part of the pipeline's name
+        // (`LONGROAD_LIBRARY_PRIMED_SAMPLERS=1`).
+        let places = if super::library::primed_samplers_kept() {
+            super::samplers::primed_places(&static_samplers, aniso_point_mip_supported)
+        } else {
+            None
+        };
+        let _samplers = super::library::with_static_samplers(!samplers.is_empty() && places.is_none());
+        let root_blob = match places {
+            Some(places) => [&root_blob[..], &places[..]].concat(),
+            None => root_blob,
+        };
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),

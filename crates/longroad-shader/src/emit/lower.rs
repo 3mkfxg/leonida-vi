@@ -46,6 +46,12 @@ fn quad_guard_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LONGROAD_QUAD_GUARD").is_some_and(|v| v == "1" || v == "2"))
 }
 
+/// `LONGROAD_QUAD_ATOM_TRUE=1`: see `Atom::Quad` in [`Lower`]'s mask atoms (diagnostic).
+fn quad_atom_true() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LONGROAD_QUAD_ATOM_TRUE").is_some_and(|v| v == "1"))
+}
+
 fn quad_guard_swizzle_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LONGROAD_QUAD_GUARD").is_some_and(|v| v == "2"))
@@ -4604,6 +4610,10 @@ impl<'a> Lower<'a> {
                 self.pending_masks.push((v, b, i));
                 Ok(v)
             }
+            // `LONGROAD_QUAD_ATOM_TRUE=1` (diagnostic, 2026-12-02): "some lane of the quad is set" taken as true, as
+            // before dakisback2 98f216158 made it exact (quad_any): for bright lines along triangle edges on vehicle
+            // glass, seen since that commit came in. Part of the shader key, as every LONGROAD_ switch read here.
+            Atom::Quad(_) if quad_atom_true() => Ok(self.s.m.bool(true)),
             Atom::Quad(v) => Ok(self
                 .quad_bits
                 .get(&v)

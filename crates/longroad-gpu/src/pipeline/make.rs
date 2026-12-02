@@ -159,6 +159,37 @@ unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
 
+/// Whether the pipeline `key` ended a warm-up process (`warm-bad.txt` beside
+/// the library, read once): a run does not make it, as the driver's compiler
+/// crashing in the run's own process ends the run. An AMD player's run ended
+/// at loading in `amdxc64.dll` (a read of 0x8) making a compute pipeline,
+/// after the preload had seen ten `CS_RaytracingResolve` pipelines end its
+/// processes with 0xc0000005 (2026-12-02; VIctory AMD 2b88c2e8 leaves such
+/// pipelines out the same way). The warm-up keeps only its own translator's
+/// and driver's lines there, so a new build tries them again.
+/// `LONGROAD_SKIP_WARM_BAD=0`: made anyway.
+fn warm_bad(key: &str) -> bool {
+    static BAD: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    BAD.get_or_init(|| {
+        if !crate::switch::on_unless_zero("LONGROAD_SKIP_WARM_BAD") {
+            return Default::default();
+        }
+        let text = super::library::folder()
+            .and_then(|dir| std::fs::read_to_string(dir.join("warm-bad.txt")).ok())
+            .unwrap_or_default();
+        let bad: std::collections::HashSet<String> =
+            text.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).map(str::to_owned).collect();
+        if !bad.is_empty() {
+            tracing::info!(
+                count = bad.len(),
+                "pipelines that ended a warm-up process are not made in this run (LONGROAD_SKIP_WARM_BAD=0: made)"
+            );
+        }
+        bad
+    })
+    .contains(key)
+}
+
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let mut key = blake3::Hasher::new();
@@ -192,6 +223,10 @@ impl Pending {
 
     fn make(&self) {
         self.make_with(|| {
+            if warm_bad(&self.key) {
+                tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler ended a warm-up process on it (warm-bad.txt)");
+                return None;
+            }
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);

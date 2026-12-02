@@ -323,6 +323,21 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// The most host lists kept idle: [`IDLE_MOST`]'s, or
+/// `LONGROAD_LIST_POOL_MOST=<n>` (16 to 4096). Each is a command allocator
+/// and a list of the driver's (some 0.8 MB empty, and an allocator keeps the
+/// most it recorded); the pool stood at 512 in gameplay (run base-new).
+#[cfg(windows)]
+fn idle_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("LONGROAD_LIST_POOL_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(IDLE_MOST.0, |n| n.clamp(16, 4096))
+    })
+}
+
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
 // patch 13 (and the idle trim of its base).
 
@@ -401,7 +416,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
             // Its submission has run: its prelude and read-backs serve another list.
             host.give_prelude();
             host.recycle_read_backs();
@@ -412,7 +427,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
@@ -541,16 +556,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_for_detached() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = std::mem::replace(&mut list.host, fresh) else {
             continue;
         };
         // (Submitted again without a reset: it runs closed, empty.)
@@ -600,6 +612,49 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     parts
 }
 
+/// Whether a back list of a thin recording ([`thin`]) gives its host list to
+/// the submission and takes another only when a recording begins on it
+/// (`thin`'s `back_list`), instead of at once (`LONGROAD_LAZY_BACKS=1`; off by
+/// default until measured). Each recording the title had not reset yet held an
+/// empty host list open for that reset, with its command allocator: the
+/// driver's memory of an allocator and a list is some 0.8 MB empty, and an
+/// allocator keeps the most it ever recorded (`list_memory` example).
+#[cfg(windows)]
+pub(crate) fn lazy_backs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LONGROAD_LAZY_BACKS")) && thin::on()
+}
+
+/// A host list open for recording, left so for the title's next call on its
+/// list, a reset, which finds it so (or wants it closed).
+#[cfg(windows)]
+fn fresh_left_open() -> Option<crate::host::HostList> {
+    let fresh = fresh_list()?;
+    fresh.leave_open();
+    Some(fresh)
+}
+
+/// What a submitted list is left in place of the host list it gives: a new
+/// one ([`fresh_left_open`]), or with [`lazy_backs`] none for now (`Some(None)`);
+/// `None` if a new one was wanted and none could be had.
+#[cfg(windows)]
+fn fresh_for_detached() -> Option<Option<crate::host::HostList>> {
+    if lazy_backs() {
+        return Some(None);
+    }
+    fresh_left_open().map(Some)
+}
+
+/// Host lists by where they wait, for the memory line: idle (reset, ready to
+/// record), back lists of thin recordings nobody uses, and how many of those
+/// hold a host list.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn pool_counts() -> [usize; 3] {
+    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+    let (backs, holding) = thin::backs_held();
+    [idle, backs, holding]
+}
+
 /// Takes the host sides of submitted lists (each once, however often the
 /// submission names it) and leaves each list a new, closed host list for
 /// its next reset: what was taken, and which of them run in what order.
@@ -615,17 +670,14 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_for_detached() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = std::mem::replace(&mut (*list).host, fresh) else {
                 continue;
             };
             // (Submitted again without a reset: it runs closed, empty.)

@@ -732,14 +732,130 @@ struct HeapRanges<T>(Vec<Option<(T, u64, u64)>>);
 /// Descriptor-derived references belong to the heap that produced them.
 pub(crate) struct BufferSweep {
     passes: u64,
-    ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    ranges: SweepState<crate::shadow::Shadow>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self { passes: 0, ranges: SweepState::default(), unwatched: Default::default() }
+    }
+}
+
+mod heap_sweep;
+
+/// The parts of a heap's slots ([`HEAP_ROUND`]; `HostHeap::buffer_slots_of`).
+const PARTS: usize = HEAP_ROUND as usize;
+
+/// A copy and the span of it that ranges cover.
+type Span<T> = (std::sync::Arc<T>, u64, u64);
+
+/// A copy's address, as [`crate::host::ByCopy`] wants it.
+fn copy_key<T>(copy: &std::sync::Arc<T>) -> usize {
+    std::sync::Arc::as_ptr(copy) as usize
+}
+
+/// What a heap's pass keeps of its slots: each slot's range, the spans of
+/// each copy joined anew at every pass from all of them, or kept up to date
+/// as slots change ([`heap_sweep::IndexedSweep`], `LONGROAD_INDEX_HEAP_SPANS`).
+enum SweepState<T> {
+    Legacy(HeapRanges<std::sync::Arc<T>>),
+    Indexed(heap_sweep::IndexedSweep<T>),
+}
+
+/// Whether the spans are kept up to date as slots change (on unless
+/// `LONGROAD_INDEX_HEAP_SPANS=0`; `LONGROAD_AB` can name it). By turns of 4 s
+/// over 41 cycles (RTX 5080, 5950X, 2026-12-02): the spans 2.9 -> 0.7 ms a
+/// frame, the slots 4.7 -> 4.0, the submitting thread's wait at the lists'
+/// close 2.0 -> 1.0, lower in every cycle; the frame the same, as the pass runs
+/// beside that thread; the picture the same. On by default since.
+fn index_heap_spans() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on_unless_zero("LONGROAD_INDEX_HEAP_SPANS");
+        tracing::info!(backend = if on { "indexed" } else { "joined every pass" }, "heap buffer spans (LONGROAD_INDEX_HEAP_SPANS)");
+        on
+    })
+}
+
+impl<T> Default for SweepState<T> {
+    fn default() -> Self {
+        Self::new(index_heap_spans())
+    }
+}
+
+impl<T> SweepState<T> {
+    fn new(indexed: bool) -> Self {
+        if indexed { Self::Indexed(Default::default()) } else { Self::Legacy(HeapRanges(Vec::new())) }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Legacy(ranges) => ranges.0.clear(),
+            Self::Indexed(sweep) => sweep.clear(),
+        }
+    }
+
+    /// The slots of one part are looked at again in this pass: those not
+    /// set in it show nothing any more.
+    fn forget_part(&mut self, part: u32) {
+        match self {
+            Self::Legacy(ranges) => ranges.forget_part(part, PARTS as u32),
+            Self::Indexed(sweep) => sweep.forget_part(part),
+        }
+    }
+
+    fn set(&mut self, slot: u32, range: Option<Span<T>>) {
+        match self {
+            Self::Legacy(ranges) => ranges.set(slot, range),
+            Self::Indexed(sweep) => sweep.set(slot, range),
+        }
+    }
+
+    /// For `LONGROAD_AB`: the slots seen so far go over to the other way of
+    /// keeping them, at a pass's start (nothing is looked at again).
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn change_backend(&mut self, indexed: bool) {
+        if matches!(self, Self::Indexed(_)) == indexed {
+            return;
+        }
+        let mut next = Self::new(indexed);
+        match self {
+            Self::Legacy(ranges) => {
+                for (slot, range) in ranges.0.iter_mut().enumerate() {
+                    if let Some(range) = range.take() {
+                        next.set(slot as u32, Some(range));
+                    }
+                }
+            }
+            Self::Indexed(sweep) => sweep.take_slots(|slot, range| next.set(slot, Some(range))),
+        }
+        *self = next;
+    }
+
+    /// Calls `visit` with each copy's span, once per copy (in no particular
+    /// order); the copies and the views.
+    fn each_span(&mut self, mut visit: impl FnMut(&Span<T>)) -> (usize, u32) {
+        match self {
+            Self::Legacy(ranges) => {
+                let mut spans: crate::host::ByCopy<Span<T>> = Default::default();
+                let mut views = 0u32;
+                for (copy, from, to) in ranges.ranges() {
+                    views += 1;
+                    let span = spans.entry(copy_key(copy)).or_insert_with(|| (copy.clone(), *from, *to));
+                    span.1 = span.1.min(*from);
+                    span.2 = span.2.max(*to);
+                }
+                spans.values().for_each(&mut visit);
+                (spans.len(), views)
+            }
+            Self::Indexed(sweep) => {
+                sweep.finish();
+                sweep.values().for_each(&mut visit);
+                (sweep.len(), sweep.views())
+            }
+        }
     }
 }
 
@@ -834,6 +950,94 @@ mod heap_range_tests {
             best(&mut || join::<std::hash::RandomState>(&mut table.values())),
             best(&mut || join::<std::hash::BuildHasherDefault<crate::host::AddressHash>>(&mut slots.ranges())),
         );
+    }
+
+    /// `LONGROAD_INDEX_HEAP_SPANS`: pass after pass of slots changed, parts
+    /// looked at again (some of their slots gone) and whole rounds, the
+    /// spans kept up to date are those joined from every slot, and so after
+    /// turns from one way of keeping them to the other.
+    #[test]
+    fn indexed_spans_are_the_joined_spans_through_passes_and_turns() {
+        use super::{PARTS, Span, SweepState, copy_key};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        fn spans(sweep: &mut SweepState<u32>) -> (u32, Vec<(usize, u64, u64)>) {
+            let mut all = Vec::new();
+            let (copies, views) = sweep.each_span(|(copy, from, to)| all.push((copy_key(copy), *from, *to)));
+            assert_eq!(copies, all.len());
+            all.sort_unstable();
+            (views, all)
+        }
+        fn oracle(slots: &BTreeMap<u32, Span<u32>>) -> (u32, Vec<(usize, u64, u64)>) {
+            let mut joined: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+            for (copy, from, to) in slots.values() {
+                let span = joined.entry(copy_key(copy)).or_insert((*from, *to));
+                (span.0, span.1) = (span.0.min(*from), span.1.max(*to));
+            }
+            (slots.len() as u32, joined.into_iter().map(|(k, (a, b))| (k, a, b)).collect())
+        }
+        let copies: Vec<Arc<u32>> = (0..24).map(Arc::new).collect();
+        let mut state = 0x1234_5678_u64;
+        let mut random = |n: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % n
+        };
+        const SLOTS: u32 = 700;
+        let mut sweeps = [SweepState::new(false), SweepState::new(true)];
+        let mut slots: BTreeMap<u32, Span<u32>> = BTreeMap::new();
+        for pass in 0..300u32 {
+            // What each slot shows this pass, for those looked at.
+            let mut look: Vec<(u32, Option<Span<u32>>)> = Vec::new();
+            let pick = |random: &mut dyn FnMut(usize) -> usize| -> Option<Span<u32>> {
+                (random(5) != 0).then(|| {
+                    let from = random(1 << 16) as u64;
+                    (copies[random(copies.len())].clone(), from, from + 1 + random(4096) as u64)
+                })
+            };
+            if pass % 40 == 0 {
+                for sweep in &mut sweeps {
+                    sweep.clear();
+                }
+                slots.clear();
+                look.extend((0..SLOTS).map(|slot| (slot, pick(&mut random))));
+            } else {
+                let part = pass % PARTS as u32;
+                for sweep in &mut sweeps {
+                    sweep.forget_part(part);
+                }
+                slots.retain(|slot, _| slot % PARTS as u32 != part);
+                // The part's slots, some no longer there; then some written.
+                for s in (0..SLOTS).filter(|s| s % PARTS as u32 == part) {
+                    if random(6) != 0 {
+                        let range = pick(&mut random);
+                        look.push((s, range));
+                    }
+                }
+                for _ in 0..random(40) {
+                    let s = random(SLOTS as usize) as u32;
+                    let range = pick(&mut random);
+                    look.push((s, range));
+                }
+            }
+            for (slot, range) in look {
+                for sweep in &mut sweeps {
+                    sweep.set(slot, range.clone());
+                }
+                match range {
+                    Some(r) => slots.insert(slot, r),
+                    None => slots.remove(&slot),
+                };
+            }
+            let want = oracle(&slots);
+            for sweep in &mut sweeps {
+                assert_eq!(spans(sweep), want, "pass {pass}");
+            }
+            if pass % 7 == 3 {
+                let to = random(2) == 0;
+                sweeps[1].change_backend(to);
+                assert_eq!(spans(&mut sweeps[1]), want, "pass {pass}, turned");
+            }
+        }
     }
 }
 
@@ -1181,15 +1385,19 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched } = &mut *kept;
+    #[cfg(feature = "diagnostics")]
+    if let Some(indexed) = crate::ab::pick("LONGROAD_INDEX_HEAP_SPANS") {
+        ranges.change_backend(indexed);
+    }
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
-        ranges.0.clear();
+        ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
+        ranges.forget_part(part);
         let mut slots = host.buffer_slots_of(part, parts);
         slots.extend(changed);
         slots
@@ -1266,17 +1474,6 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
-    // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
-    let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
-    }
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -1288,21 +1485,24 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let every = *EVERY.get_or_init(|| {
         std::env::var("LONGROAD_UNWATCHED_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
     });
-    let mut found = Vec::with_capacity(spans.len());
+    // Per host copy, the span its picked views cover.
+    let mut found = Vec::new();
+    let mut bytes = 0u64;
     let mut next_unwatched = std::collections::HashMap::new();
-    for (shadow, from, to) in spans.values() {
+    let (copies, views) = ranges.each_span(|(shadow, from, to)| {
+        bytes += to - from;
         if every > 1 && shadow.unwatched() {
             let id = shadow.id();
             if let Some(&(last, low, high)) = unwatched.get(&id)
                 && frame >= last && frame - last < every && low <= *from && *to <= high
             {
                 next_unwatched.insert(id, (last, low, high));
-                continue;
+                return;
             }
             next_unwatched.insert(id, (frame, *from, *to));
         }
         found.push((shadow.clone(), *from, (*to).min(*from + shadow.left(*from))));
-    }
+    });
     *unwatched = next_unwatched;
     drop(kept);
     #[cfg(feature = "diagnostics")]
@@ -1320,7 +1520,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::info!(
             slots = slots.len(),
             views,
-            copies = spans.len(),
+            copies,
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
             "buffer views of the heap made ready for shaders that pick them by index"

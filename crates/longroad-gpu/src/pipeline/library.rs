@@ -297,6 +297,21 @@ impl Drop for StaticSamplers {
     }
 }
 
+/// `LONGROAD_LIBRARY_PRIMED_SAMPLERS=1`: a pipeline whose static samplers
+/// were all made first, when the device was made, in the order of the
+/// cache's list (`samplers::prime`), is loaded from and stored in the
+/// library, its samplers' places in its name (`samplers::primed_places`).
+/// Off by default. Those places are the same in every process whose list
+/// begins the same: the shortcut of [`with_static_samplers`] holds for the
+/// others only. Without it every such pipeline is compiled in every run,
+/// and a rebuilt executable finds none of them in the driver's own cache
+/// (12 threads compiling for minutes in runs prof-1 and prof-2,
+/// 2026-12-02).
+pub(crate) fn primed_samplers_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LONGROAD_LIBRARY_PRIMED_SAMPLERS").is_some_and(|v| v == "1"))
+}
+
 /// `LONGROAD_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
 /// loaded from and stored in the library too, as before.
 fn static_samplers_kept() -> bool {

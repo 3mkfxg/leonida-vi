@@ -2664,6 +2664,18 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64) {
         frame_at(&ring, now_ms.saturating_sub(idle_ms))
     };
     static EVICTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // The card's use as `room` weighs it: less what lies free in the texture
+    // blocks (`LONGROAD_SLOT_EVICT_FREE_BLOCKS=0`: the system's figure alone).
+    // A texture let go frees its piece of a 64 MiB block, which the system
+    // still counts until the whole block is empty: weighed by the system's
+    // figure, eviction never got under its low line while 1.1-1.8 GB of the
+    // blocks lay free (a player's 16 GB card at 4K, 2026-12-02) and took
+    // every idle texture it could, 256 MB a sweep.
+    let used = if used > budget / 100 * low && crate::switch::on_unless_zero("LONGROAD_SLOT_EVICT_FREE_BLOCKS") {
+        used.saturating_sub(crate::pool::texture_room())
+    } else {
+        used
+    };
     let (on, need) = slot_plan(EVICTING.load(Relaxed), budget, used, high, low, cap);
     EVICTING.store(on, Relaxed);
     SLOT_STATE[0].store(u64::from(on), Relaxed);

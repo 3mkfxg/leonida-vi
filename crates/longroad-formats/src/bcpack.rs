@@ -226,8 +226,18 @@ impl Tables {
                 // widths again in all entries but the first) as pixel 0's
                 // index, so the stored indices land one pixel late and the
                 // last spills into set 1, which no entry uses (0 bits).
-                for v in ix.ix.as_flattened_mut() {
-                    *v = r.u16() as i16;
+                // `LONGROAD_BC7_DICT_OLD=1` (diagnostic, 2026-12-02): the word
+                // skipped and 31 slots read, as before f9de61c5, to see whether
+                // the lines on vehicle glass came in with that change.
+                if bc7_dict_old() {
+                    r.u16();
+                    for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        *v = r.u16() as i16;
+                    }
+                } else {
+                    for v in ix.ix.as_flattened_mut() {
+                        *v = r.u16() as i16;
+                    }
                 }
                 (ep, ix)
             })
@@ -256,6 +266,12 @@ impl Tables {
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
+/// `LONGROAD_BC7_DICT_OLD=1`: BC7 dictionary entries read as before f9de61c5 (diagnostic).
+fn bc7_dict_old() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LONGROAD_BC7_DICT_OLD").is_some_and(|v| v == "1"))
+}
+
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,

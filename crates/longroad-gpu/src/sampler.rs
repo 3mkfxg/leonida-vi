@@ -103,6 +103,14 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
     }
 }
 
+/// `LONGROAD_ANISO_POINT_MIP=0`: anisotropic point-mip samplers made as linear-mip ones, as on devices
+/// without it (diagnostic, 2026-12-02: lines along triangle edges on vehicle glass came in with dakisback2
+/// 98f216158, which started using the point-mip form where the device has it).
+pub(crate) fn aniso_point_mip_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LONGROAD_ANISO_POINT_MIP").is_none_or(|v| v != "0"))
+}
+
 /// Adjusts a host `D3D12_FILTER` for devices without `AnisoFilterWithPointMipSupported`:
 /// degrades anisotropic point-mip (`0x54` + reduction bits) to linear-mip (`| 1`).
 pub(crate) fn filter_for_host(filter: D3D12_FILTER, aniso_point_mip_supported: bool) -> D3D12_FILTER {

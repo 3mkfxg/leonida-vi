@@ -113,6 +113,13 @@ const SETTINGS: &[(&str, &str)] = &[
     ("LONGROAD_SLOT_EVICT", "1"),
     ("LONGROAD_ALLOCATOR_TRIM", "1"),
     ("LONGROAD_BUDGET_PACK", "1"),
+    // Windows outside buffers in card memory the CPU maps (while a fifth of the budget is free),
+    // and back lists of thin recordings take a host list only when a recording begins, with at
+    // most 192 kept idle: 2.3-2.8 GB less of the PC's memory, the same speed, and on a full
+    // card no more of its memory (batches 4-6, 2026-12-02)
+    ("LONGROAD_WINDOWS_BAR_MB", "4096"),
+    ("LONGROAD_LAZY_BACKS", "1"),
+    ("LONGROAD_LIST_POOL_MOST", "192"),
 ];
 
 /// Path settings a start keeps from its surroundings; every other

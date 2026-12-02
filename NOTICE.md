@@ -15,8 +15,8 @@ written by others and remains theirs:
   yeedgrthfgv, 101Leafy, Manley.B and others.
 - VIctory-Nvidia-Linux, by dakisback2: the shader translator and the hardware ray tracing.
 - Pieces from Biskwit (VIctory-reloaded), KyleS98 (VIctory-Neo), tiadiff (VIctory-NVIDIA-LowStutter),
-  Ranxanat0r, DexNom, Belobug, fxceless, skornuta and the other authors named in the source comments next
-  to their work.
+  Ranxanat0r, DexNom, Belobug, fxceless, skornuta, ubiquitarianism (mandy), tshadofr (Leila), eikkapine
+  (VIctory AMD) and the other authors named in the source comments next to their work.
 
 Code from outside these projects keeps its own notices: AMD (crates/longroad-formats/src/texture.rs),
 Valve (crates/longroad-shader/src/gfx10/opcodes.rs) and XCL (crates/longroad-loader/src/console_insn.rs).

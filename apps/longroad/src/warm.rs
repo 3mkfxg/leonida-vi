@@ -35,21 +35,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     longroad_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
-    // The driver keeps what is made here by program path and card: made by
-    // another copy of this program, or on the other card of a PC with two, a
-    // pipeline is not made for this one (v2026.11.27.8 made them all on an RTX
-    // 5060 Ti while the runs played on the RTX 5070 beside it: black parts in
-    // the picture where the 5070 had not made a pipeline yet).
-    let fingerprint = {
-        let program = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let card = longroad_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
-        let mut h = blake3::Hasher::new();
-        h.update(known::fingerprint().as_bytes());
-        h.update(program.as_bytes());
-        h.update(card.as_bytes());
-        (h.finalize().to_hex()[..16].to_owned(), card)
-    };
-    let (fingerprint, card) = fingerprint;
+    let (fingerprint, card) = fingerprint();
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
@@ -62,8 +48,19 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             done.insert(key);
         }
     }
-    let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let mut bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
+    // Lines of another translator or driver go: the runs leave out what this
+    // file names (`pipeline::make`), and this warm-up tries those again.
+    let kept: String = bad
+        .lines()
+        .filter(|l| l.split(' ').nth(1) == Some(fingerprint.as_str()))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    if kept.len() != bad.len() {
+        std::fs::write(&bad_file, &kept).with_context(|| format!("writing {}", bad_file.display()))?;
+        bad = kept;
+    }
+    let bad = bad_keys(&bad, &fingerprint);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
     // Those earlier runs drew with first, the others in no order (by key).
@@ -123,7 +120,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             (Some(why), Some((&n, after))) => {
                                 // The one it was at.
                                 println!("pipeline {n} {}: {why}", keys[n]);
-                                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                                let _ = writeln!(lock(&bad_out), "{} {fingerprint} {why}", keys[n]);
                                 lock(&state).2 += 1;
                                 rest = after;
                             }
@@ -164,7 +161,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let keys = known::keys(&dir);
     let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
     let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let bad = bad_keys(&bad, &fingerprint().0);
     let early: HashSet<&str> = early.lines().collect();
     let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
     let mut all: Vec<usize> = (0..keys.len())
@@ -202,6 +199,39 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         began.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+/// What the driver's cached pipelines of this warm-up depend on, and the
+/// card's name. The driver keeps what is made here by program path and card:
+/// made by another copy of this program, or on the other card of a PC with
+/// two, a pipeline is not made for this one (v2026.11.27.8 made them all on
+/// an RTX 5060 Ti while the runs played on the RTX 5070 beside it: black
+/// parts in the picture where the 5070 had not made a pipeline yet).
+fn fingerprint() -> (String, String) {
+    let program = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let card = longroad_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
+    let mut h = blake3::Hasher::new();
+    h.update(known::fingerprint().as_bytes());
+    h.update(program.as_bytes());
+    h.update(card.as_bytes());
+    (h.finalize().to_hex()[..16].to_owned(), card)
+}
+
+/// The keys of `warm-bad.txt` (lines `<key> <fingerprint> <how it ended>`)
+/// that ended a process under `fingerprint`: the same translator, driver,
+/// program and card. Others are tried again: a new translator or driver may
+/// make them (the AMD compiler's crashes on `CS_RaytracingResolve`, gone
+/// with a translation that keeps its size queries, 2026-12-02), and lines
+/// written before the fingerprint was (`<key> <how it ended>`) are of an
+/// earlier build.
+fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
+    text.lines()
+        .filter_map(|l| {
+            let mut words = l.split(' ');
+            let key = words.next()?;
+            (words.next()? == fingerprint).then_some(key)
+        })
+        .collect()
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -284,4 +314,20 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bad_keys;
+
+    #[test]
+    fn bad_pipelines_of_another_translator_or_driver_are_tried_again() {
+        let text = "aa11 0123456789abcdef exit code: 0xc0000005\n\
+                    bb22 fedcba9876543210 exit code: 0xc0000005\n\
+                    cc33 exit code: 0xc0000005\n\
+                    dd44 0123456789abcdef hung for 180 s\n";
+        let mut bad: Vec<&str> = bad_keys(text, "0123456789abcdef").into_iter().collect();
+        bad.sort_unstable();
+        assert_eq!(bad, ["aa11", "dd44"]);
+    }
 }
