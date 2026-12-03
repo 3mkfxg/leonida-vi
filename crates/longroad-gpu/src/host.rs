@@ -397,11 +397,22 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
 }
 
+/// How long [`ram_idle_ms`] keeps them with plenty of the PC's memory free
+/// (`LONGROAD_RAM_KEEP_MS`; 300,000, five minutes; never under 10,000).
+/// DEBUG (A/B, 2026-12-03): the Lab's PCs with 64 GB report a median of
+/// 40.7 GB for longroad against Darner's 19.5; with 32 GB (10 s here) 28
+/// against 24.
+fn ram_kept_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LONGROAD_RAM_KEEP_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(300_000, |ms| ms.max(10_000))
+    })
+}
+
 fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const KEPT_MS: u64 = 300_000;
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
-        return KEPT_MS;
+        return ram_kept_ms();
     }
     const NORMAL_MS: u64 = 10_000;
     const MODERATE_MS: u64 = 5_000;
