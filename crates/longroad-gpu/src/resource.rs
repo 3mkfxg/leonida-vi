@@ -1332,6 +1332,14 @@ struct Hosted {
     /// made after that came back: not taken so again for [`PROTECT_MS`].
     slot_evicted: std::sync::atomic::AtomicU64,
     slot_returned: std::sync::atomic::AtomicU64,
+    /// Its next host copy is made in the PC's memory (`LONGROAD_TEX_PARK=2`,
+    /// [`park`]): set when the copy is parked, cleared when it is promoted.
+    park: std::sync::atomic::AtomicBool,
+    /// Its host copy was moved whole ([`park`]) and the new one's upload has
+    /// not been seen run by a slot yet: its slots show the old copy until
+    /// then (`descriptor::host`'s `texture_slot_flip_moved`), never the new
+    /// one before its bytes are in.
+    moved: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1470,6 +1478,59 @@ pub(crate) fn want_level(this: This, first: u32) {
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
+}
+
+/// The bytes of title memory a texture resource takes; `None` for a buffer,
+/// a null handle, or a description without a size.
+#[cfg(windows)]
+pub(crate) fn texture_bytes(this: This) -> Option<u64> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    footprint(&r.desc).map(|f| f.size)
+}
+
+/// Whether title texture `this`'s host copy was moved whole by the park and
+/// its new copy is not known shown yet ([`Hosted::moved`]).
+#[cfg(windows)]
+pub(crate) fn park_moved(this: This) -> bool {
+    !this.is_null() && resource(this).host.moved.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A slot was made from the moved copy of title texture `this` after its
+/// upload had run: later slots of it may be made at once.
+#[cfg(windows)]
+pub(crate) fn park_moved_shown(this: This) {
+    if !this.is_null() {
+        resource(this).host.moved.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The slots of title texture `r`, whose host copy was taken out to be made
+/// again elsewhere, are due at the next texture pass (as if its memory had
+/// been mapped again: `descriptor::host::remapped`).
+#[cfg(windows)]
+fn remade_due(r: &Resource) {
+    // Its first byte alone: the slots of views that begin there. The title
+    // packs other textures where its larger levels would be, and a range of
+    // its whole size made theirs due as well.
+    crate::descriptor::host::remapped(r.data() as usize, 1);
+}
+
+/// Up to `most` entries of the table `all` from `from` on, and where the
+/// next part begins (`None`: that was the last).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn table_part(all: &std::collections::BTreeSet<usize>, from: usize, most: usize) -> (Vec<usize>, Option<usize>) {
+    let part: Vec<usize> = all.range(from..).take(most).copied().collect();
+    let next = match part.last() {
+        Some(&last) if part.len() == most => last.checked_add(1),
+        _ => None,
+    };
+    (part, next)
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -1841,6 +1902,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let texture = match texture {
             Some(texture) => Some(texture),
+            // Parked by the moves ([`park`]): made in the PC's memory.
+            None if r.host.park.load(Relaxed) && crate::pool::park_on() => {
+                crate::pool::parked_next(|| host_texture(&r.desc.levels_from(base), r.host.state, clear))
+            }
             None => host_texture(&r.desc.levels_from(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
@@ -1967,6 +2032,21 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// The card's use as [`room`] weighs it (what is in use, less what lies free
+/// in the texture blocks, plus what is kept for card copies of title buffers
+/// and for render targets) and the line it is weighed against; `None`
+/// without the card's figures, or with `LONGROAD_TEXTURE_BUDGET_MB`.
+#[cfg(windows)]
+pub(crate) fn room_weighed(memory: Option<[u64; 4]>) -> Option<(u64, u64)> {
+    if std::env::var_os("LONGROAD_TEXTURE_BUDGET_MB").is_some() {
+        return None;
+    }
+    let [budget, used, ..] = memory?;
+    let weighed =
+        used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+    Some((weighed, room_line(budget)))
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
@@ -2385,6 +2465,8 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
+    // (Its own thread, started once; nothing when off.)
+    park::start();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("LONGROAD_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -3334,6 +3416,8 @@ fn hand_out_resource(
             grown: std::sync::atomic::AtomicBool::new(false),
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
+            park: std::sync::atomic::AtomicBool::new(false),
+            moved: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3971,6 +4055,11 @@ pub(crate) fn test_buffer(width: u64) -> This {
     assert_eq!(hr, S_OK);
     out
 }
+
+/// Host copies moved whole between the card and the PC's memory
+/// (`LONGROAD_TEX_PARK=2`).
+#[cfg(windows)]
+pub(crate) mod park;
 
 #[cfg(test)]
 mod tests {

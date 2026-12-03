@@ -14,6 +14,8 @@ written by others and remains theirs:
 - VIctory-NVIDIA, by trustno1-coder and its contributors, with the pull requests of t90, Starchaser1024,
   yeedgrthfgv, 101Leafy, Manley.B and others.
 - VIctory-Nvidia-Linux, by dakisback2: the shader translator and the hardware ray tracing.
+- Darner, by trustno1-coder (TrustNo1/Darner 60c766d0): the texture park (`LONGROAD_TEX_PARK`, pool.rs and
+  resource/park.rs).
 - Pieces from Biskwit (VIctory-reloaded), KyleS98 (VIctory-Neo), tiadiff (VIctory-NVIDIA-LowStutter),
   Ranxanat0r, DexNom, Belobug, fxceless, skornuta, ubiquitarianism (mandy), tshadofr (Leila), eikkapine
   (VIctory AMD) and the other authors named in the source comments next to their work.
