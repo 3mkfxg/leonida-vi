@@ -7719,12 +7719,16 @@ impl HostList {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
+                #[cfg(feature = "diagnostics")]
+                crate::texture::alias_source_moved(texture, wanted);
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
+                    #[cfg(feature = "diagnostics")]
+                    crate::texture::alias_source_moved(texture, wanted);
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -10821,6 +10825,8 @@ impl Meter {
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::texture::alias_line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {
