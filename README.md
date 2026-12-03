@@ -139,6 +139,12 @@ in VIctory builds. Either way works:
   `%LOCALAPPDATA%\victory\data\7952987A` (or `<VICTORY_HOME>\data\7952987A`; `victory.exe config` prints it) into
   `%LOCALAPPDATA%\longroad\data\7952987A`. Back up longroad's own first if it has one.
 
+Copy in File Explorer or an ordinary PowerShell window. Windows redirects what a Store-installed app writes under
+`%LOCALAPPDATA%`, and the shells and AI tools it starts do the same; the Claude desktop app is one such app. A copy
+made there lands in `%LOCALAPPDATA%\Packages\<app>\LocalCache\Local\longroad\...`, and a game started normally
+doesn't see it: move it from there into `%LOCALAPPDATA%\longroad\data\7952987A`. The game's logs land there too
+when such an app starts the game. Putting a save in the game folder's `Saves` for **IMPORT SAVE** isn't affected.
+
 ## More settings
 
 `scripts\launch.ps1` lists every option. Any `LONGROAD_...` switch can be added with
