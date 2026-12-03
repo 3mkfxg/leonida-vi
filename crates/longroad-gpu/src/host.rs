@@ -3893,6 +3893,12 @@ fn joins_asked() -> (usize, usize) {
     if let Some(on) = crate::ab::pick("LONGROAD_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
     }
+    // 16 against what was asked (8 from the launcher): kilo-nvidia's landing11 found 16 against 1
+    // 43.6 -> 42.25 ms a frame.
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LONGROAD_JOIN_16") {
+        return (if on { 16 } else { parts }, lists);
+    }
     (parts, lists)
 }
 
