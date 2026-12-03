@@ -110,7 +110,24 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// Turns of the hash since it last found a change the guard had not seen
+    /// ([`hash_backoff`]).
+    quiet: u32,
 }
+
+/// Whether a guarded texture whose last [`BACKOFF_AFTER`] turns of the hash
+/// found it as it was takes only one of every [`BACKOFF_EVERY`] of its turns
+/// from then on, until the hash finds a change (`LONGROAD_TEXTURE_HASH_BACKOFF=1`;
+/// off by default; `LONGROAD_AB` can flip it). After mandy (NotRexed/leonida)
+/// b8bd3711, itself after kylepelham/El1xr d9fc89a4: a frame there hashed 38 to
+/// 40 MB of such textures and found no change the guard had not seen.
+fn hash_backoff() -> bool {
+    crate::asked_for!("LONGROAD_TEXTURE_HASH_BACKOFF")
+}
+
+/// See [`hash_backoff`].
+const BACKOFF_AFTER: u32 = 4;
+const BACKOFF_EVERY: u64 = 16;
 
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
@@ -1731,9 +1748,14 @@ impl Staging {
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
+            // A quiet texture takes one of its turns in BACKOFF_EVERY ([`hash_backoff`]).
+            let every = match last.quiet >= BACKOFF_AFTER && hash_backoff() {
+                true => hash_every.saturating_mul(BACKOFF_EVERY),
+                false => hash_every,
+            };
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(hash_every);
+                .is_multiple_of(every);
             // A texture starts hot: one written that way from its first
             // frames on changes before the hash has ever caught it.
             if last.hot_until == 0 {
@@ -1743,10 +1765,16 @@ impl Staging {
             if !exact && unwritten && !turn && !hot {
                 return 0;
             }
+            if unwritten && !hot {
+                last.quiet = last.quiet.saturating_add(1);
+            }
             blind = unwritten;
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
+            if blind {
+                last.quiet = 0;
+            }
             if blind && hot_textures() {
                 last.hot_until = crate::frame::current() + HOT_FRAMES;
                 #[cfg(feature = "diagnostics")]
