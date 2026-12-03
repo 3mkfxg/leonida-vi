@@ -35,7 +35,13 @@ pub(crate) struct Shadow {
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
-    data: *mut u8,
+    /// The CPU's side: where the copy's bytes are, one run of them
+    /// ([`Shadow::data`]). Null for a window held tile by tile
+    /// (`crate::pagewin`) until a shader write is declared for it, when it
+    /// is made whole and this is set, once.
+    data: std::sync::atomic::AtomicPtr<u8>,
+    /// A window held tile by tile (`crate::pagewin`, `LONGROAD_PAGE_WINDOWS`).
+    paged: Option<Arc<crate::pagewin::Paged>>,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
@@ -745,7 +751,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
-    all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
+    all.retain(|s| s.place.is_none() && !s.data().is_null() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
     let turn = all.partition_point(|s| s.id < next);
@@ -776,7 +782,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
             done += hi - lo;
             // SAFETY: inside the mapping; nothing is in the air and the
             // submission lock is held.
-            let held = unsafe { std::slice::from_raw_parts(shadow.data.add(lo - start).cast_const(), hi - lo) };
+            let held = unsafe { std::slice::from_raw_parts(shadow.data().add(lo - start).cast_const(), hi - lo) };
             if held == title {
                 continue;
             }
@@ -1948,7 +1954,7 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
             // The snapshot's memory stays until the range is done with
             // (`copy_back_done`), which comes after this.
             match shadow.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                Some(before) => (shadow.data as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
+                Some(before) => (shadow.data() as usize, before.as_ptr() as usize, shadow.start as usize, from, to),
                 None => (0, 0, 0, 0, 0),
             }
         })
@@ -3453,6 +3459,15 @@ impl Shadow {
         *self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
     }
 
+    /// Where the copy's bytes are for the CPU, one run of them: null for a
+    /// window held tile by tile that is not made whole
+    /// (`crate::pagewin`); every reader but [`Shadow::copy`] runs only on
+    /// copies that have it (a declared write makes the window whole first,
+    /// [`Shadow::writing`]).
+    fn data(&self) -> *mut u8 {
+        self.data.load(Ordering::Acquire)
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -3462,7 +3477,8 @@ impl Shadow {
             landing: Default::default(),
             width: Default::default(),
             buffer,
-            data,
+            data: std::sync::atomic::AtomicPtr::new(data),
+            paged: None,
             gpu,
             start,
             len,
@@ -3566,6 +3582,21 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // A window held tile by tile is made whole first: its snapshot, the
+        // compare and the copy back read its bytes as one run, and a tile
+        // without memory would drop what the shaders write (`crate::pagewin`).
+        if let Some(paged) = &self.paged
+            && self.data().is_null()
+        {
+            match paged.make_whole(&self.buffer) {
+                Some(cpu) => self.data.store(cpu, Ordering::Release),
+                None => {
+                    // (Said by `make_whole`.) Not declared: shaders write the
+                    // window, and nothing of it goes back to title memory.
+                    return;
+                }
+            }
+        }
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // With the copy-back on its own thread: counted for this submission
@@ -3635,7 +3666,7 @@ impl Shadow {
                     let (lo, hi) = (lo.max(from), hi.min(to));
                     // SAFETY: as below; `hi <= total`.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(self.data.add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
+                        std::ptr::copy_nonoverlapping(self.data().add(lo), snapshot.as_mut_ptr().add(lo), hi - lo);
                     }
                     kept.0[piece] = whole;
                 }
@@ -3649,7 +3680,7 @@ impl Shadow {
             // then. The snapshot's memory stays where it is until the
             // range is done with (`copy_back_done`).
             let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
-            let (data, snapshot) = (self.data as usize, snapshot.as_mut_ptr() as usize);
+            let (data, snapshot) = (self.data() as usize, snapshot.as_mut_ptr() as usize);
             snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, snapshot + from, to - from)));
             return;
         }
@@ -3658,7 +3689,7 @@ impl Shadow {
                 // SAFETY: the copy's mapping and the snapshot's allocation
                 // (`pooled`) both hold `total` bytes, and `to <= total`.
                 unsafe {
-                    copy_wide(self.data.add(from), snapshot.as_mut_ptr().add(from), to - from);
+                    copy_wide(self.data().add(from), snapshot.as_mut_ptr().add(from), to - from);
                 }
             }
         }
@@ -3723,7 +3754,7 @@ impl Shadow {
             for (at, n) in differing {
                 // SAFETY: inside the mapping; only the submitting thread
                 // writes it.
-                let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
+                let host = unsafe { std::slice::from_raw_parts_mut(self.data().add(at), n) };
                 let old = &before[at - from..at - from + n];
                 let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
                 let Some((first, n)) = back_piece(host, old, &mut title, &mut mask, &mut runs, read) else {
@@ -3796,7 +3827,7 @@ impl Shadow {
         // room just reserved; the card may write the mapping meanwhile, and
         // each byte read is one it held at some moment.
         unsafe {
-            std::ptr::copy_nonoverlapping(self.data.add(at), now.as_mut_ptr(), n);
+            std::ptr::copy_nonoverlapping(self.data().add(at), now.as_mut_ptr(), n);
             now.set_len(n);
         }
         // SAFETY: the snapshot's allocation holds the copy's length
@@ -3838,7 +3869,7 @@ impl Shadow {
     /// `from` on), as (offset, bytes) in order; compared on several threads
     /// when the range is big.
     fn differing(&self, from: usize, to: usize, before: &[u8]) -> Vec<(usize, usize)> {
-        let (start, data) = (self.start as usize, self.data as usize);
+        let (start, data) = (self.start as usize, self.data() as usize);
         let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
             let mut found = Vec::new();
             let mut at = a;
@@ -4081,7 +4112,7 @@ impl Shadow {
             let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
             let held = if self.card.is_some() {
-                self.data as usize
+                self.data() as usize
             } else {
                 before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
             };
@@ -4204,7 +4235,7 @@ impl Shadow {
                 // SAFETY: inside the copy's mapping. The card may be
                 // writing the copy beside these bytes; they are
                 // written here and nothing around them.
-                unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
+                unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data().add(at + r), m) };
                 held[r..r + m].copy_from_slice(&title[r..r + m]);
             }
             Ok(Some(runs))
@@ -4330,7 +4361,8 @@ impl Shadow {
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("LONGROAD_REFRESH_CHECK").is_some_and(|v| v == "1")) {
+        // (Not of a window held tile by tile: its bytes are not one run.)
+        if !*ON.get_or_init(|| std::env::var_os("LONGROAD_REFRESH_CHECK").is_some_and(|v| v == "1")) || self.data().is_null() {
             return;
         }
         const SAMPLE: usize = 256;
@@ -4345,7 +4377,7 @@ impl Shadow {
             if crate::host::read_into(at as *const u8, &mut title[..n]) {
                 // SAFETY: `[from, to)` lies inside the buffer (`update`),
                 // so these bytes are inside the copy's mapping.
-                let copy = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
+                let copy = unsafe { std::slice::from_raw_parts(self.data().add(at - start).cast_const(), n) };
                 let mut map = DIFFERING.lock().unwrap_or_else(|e| e.into_inner());
                 let map = map.get_or_insert_with(Default::default);
                 if copy == &title[..n] {
@@ -4538,7 +4570,7 @@ impl Shadow {
                     // SAFETY: inside the mapping of the copy's CPU side, which
                     // nothing else reads or writes there: no shader's range
                     // holds it, and the parts of a refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
+                    let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(at - start), next - at) };
                     if title == held {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
                     } else {
@@ -4581,7 +4613,7 @@ impl Shadow {
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
                 // refresh lie apart.
-                let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
+                let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
                 let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
                 for &(a, len) in &runs {
@@ -4608,13 +4640,23 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        // Held tile by tile: the bytes go straight into the tiles, and a tile
+        // without memory gets some only if they are not all zeros
+        // (`crate::pagewin`; also right once the window is made whole).
+        if let Some(paged) = &self.paged
+            && from < to
+        {
+            paged.write(&self.buffer, from - start, to - start, from);
+            self.changed(from - start, to - start);
+            return to - from;
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
-        let at = unsafe { self.data.add(from - start) };
+        let at = unsafe { self.data().add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
-                crate::host::copy_mapped(unsafe { self.data.add(a) }, (start + a) as *const u8, b - a, false);
+                crate::host::copy_mapped(unsafe { self.data().add(a) }, (start + a) as *const u8, b - a, false);
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
         } else {
@@ -4636,6 +4678,18 @@ impl Shadow {
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
         self.changes_only.store(true, Ordering::Relaxed);
+        // Debug (page windows): stores not declared would be dropped in a
+        // tile without memory.
+        if self.paged.is_some() {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
+                tracing::warn!(
+                    start = format_args!("{:#x}", self.start),
+                    len = format_args!("{:#x}", self.len),
+                    "page windows: shaders may store in a window held tile by tile without a declared write"
+                );
+            }
+        }
     }
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
@@ -4694,7 +4748,7 @@ impl Shadow {
         if self.card.is_some() {
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data().add(from), bytes.len()) };
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // SAFETY: the snapshot's allocation holds the copy's length.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
@@ -4704,7 +4758,7 @@ impl Shadow {
 
     /// Of a copy in the card's memory: where its CPU side is.
     pub(crate) fn card_data(&self) -> *const u8 {
-        self.data
+        self.data()
     }
 
     /// Diagnostics: of a copy in the card's memory, what its CPU side holds
@@ -4716,7 +4770,7 @@ impl Shadow {
         }
         // SAFETY: inside the mapping; the caller holds the submission lock,
         // under which it is written but for what is being landed.
-        unsafe { std::slice::from_raw_parts(self.data.add(at).cast_const(), to - at) }.to_vec()
+        unsafe { std::slice::from_raw_parts(self.data().add(at).cast_const(), to - at) }.to_vec()
     }
 
     /// Diagnostics: the offsets whose bytes have not gone to the card's side
@@ -4851,7 +4905,7 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
-        let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
+        let old = unsafe { std::slice::from_raw_parts_mut(self.data().add(at), gpu.len()) };
         let Some(first) = first_difference(gpu, old) else {
             return 0;
         };
@@ -4919,7 +4973,7 @@ impl Shadow {
         // range declared and not done with, which no refresh writes; what
         // does write it (the title's bytes put in under shader writes)
         // holds the lock held here.
-        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
+        let held = unsafe { std::slice::from_raw_parts_mut(self.data().add(at), gpu.len()) };
         let Some(first) = first_difference(gpu, held) else {
             return 0;
         };
@@ -5042,7 +5096,7 @@ impl Shadow {
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
             let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
+                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data().add(lo), &parts, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
@@ -5075,7 +5129,7 @@ impl Shadow {
         // keeps out what else writes them. Title memory that is not there
         // is looked at again when the next flight that declared the range
         // lands.
-        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        unsafe { crate::land::piece(self.start as usize + at, self.data().add(at), held.add(at), &[(0, n)], false, notes, self) }
     }
 
     /// What shaders wrote in 64 KiB block `block` (of title memory) of this
@@ -5197,7 +5251,7 @@ mod land_tests {
                 for (shadow, at) in [(&one, a), (&many, b)] {
                     crate::watch::writing(at, LEN);
                     bytes(at).copy_from_slice(&title);
-                    bytes(shadow.data as usize).copy_from_slice(&held);
+                    bytes(shadow.data() as usize).copy_from_slice(&held);
                     let card = shadow.card.as_ref().expect("made with one");
                     *card.dirty.lock().unwrap() = dirty.clone();
                     *card.sent.lock().unwrap() = super::SentRuns::of(&sent);
@@ -5214,7 +5268,7 @@ mod land_tests {
                 unsafe { many.land_card(&addressed, after, &mut notes) };
                 notes.flush();
                 assert!(bytes(a) == bytes(b), "title memory, round {round}");
-                assert!(bytes(one.data as usize) == bytes(many.data as usize), "the CPU's side, round {round}");
+                assert!(bytes(one.data() as usize) == bytes(many.data() as usize), "the CPU's side, round {round}");
             }
         }
     }
@@ -5858,7 +5912,91 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// DEBUG (`LONGROAD_WINDOW_ZEROS=1`; a thread of its own, every 30 s): of the
+/// windows whose one buffer lies in the PC's memory (no card side, not
+/// mapped on the card, not in place), the bytes of the 64 KiB tiles that
+/// held something other than zeros at any census so far. Those are what
+/// Darner's page buffers (`DARNER_PAGE_BUFFERS=3`) give memory to; the rest
+/// of such a window would take none.
+fn window_zero_census_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("LONGROAD_WINDOW_ZEROS").is_none_or(|v| v != "1") {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("longroad-window-zeros".into()).spawn(|| {
+            let mut seen: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                window_zero_census(&mut seen);
+            }
+        });
+    });
+}
+
+fn window_zero_census(seen: &mut std::collections::HashMap<u64, Vec<u64>>) {
+    const TILE: usize = 64 << 10;
+    let began = std::time::Instant::now();
+    let windows: Vec<Arc<Shadow>> = LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    let (mut count, mut bytes, mut now, mut ever) = (0u64, 0u64, 0u64, 0u64);
+    let (mut carded, mut carded_bytes, mut other) = (0u64, 0u64, 0u64);
+    let mut alive = std::collections::HashSet::new();
+    for s in &windows {
+        if !s.window {
+            continue;
+        }
+        if s.card.is_some() {
+            carded += 1;
+            carded_bytes += s.len;
+            continue;
+        }
+        if s.mapped || s.place.is_some() || s.data().is_null() {
+            other += s.len;
+            continue;
+        }
+        let len = s.len as usize;
+        let tiles = len.div_ceil(TILE);
+        let bits = seen.entry(s.id).or_insert_with(|| vec![0; tiles.div_ceil(64)]);
+        alive.insert(s.id);
+        for t in 0..tiles {
+            let (a, b) = (t * TILE, ((t + 1) * TILE).min(len));
+            // SAFETY: inside the window's buffer, mapped for as long as `s`
+            // lives; the CPU may write it meanwhile (a census, not a copy).
+            let held = unsafe {
+                let p = s.data().add(a);
+                let words = (b - a) / 8;
+                (0..words).any(|i| std::ptr::read_volatile(p.cast::<u64>().add(i)) != 0)
+                    || (words * 8..b - a).any(|i| std::ptr::read_volatile(p.add(i)) != 0)
+            };
+            if held {
+                now += (b - a) as u64;
+                bits[t / 64] |= 1 << (t % 64);
+            }
+            if bits[t / 64] & (1 << (t % 64)) != 0 {
+                ever += (b - a) as u64;
+            }
+        }
+        count += 1;
+        bytes += s.len;
+    }
+    seen.retain(|id, _| alive.contains(id));
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    tracing::info!(
+        "window zeros: {count} windows whole in the PC's memory, {:.0} MB; of them {:.0} MB in 64 KiB tiles that hold \
+         something now and {:.0} MB in tiles that did at any census (page buffers would take that; {:.0} MB less); \
+         {carded} windows on the card ({:.0} MB), {:.0} MB of others; looked at in {:.0} ms",
+        mb(bytes),
+        mb(now),
+        mb(ever),
+        mb(bytes.saturating_sub(ever)),
+        mb(carded_bytes),
+        mb(other),
+        began.elapsed().as_secs_f64() * 1e3
+    );
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    window_zero_census_start();
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
@@ -5926,11 +6064,30 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
+    // Where it would be one buffer in the PC's memory, it is held tile by
+    // tile (`LONGROAD_PAGE_WINDOWS=1`, `crate::pagewin`): only the 64 KiB
+    // tiles whose bytes are not all zeros take memory. (Asked before the
+    // shared buffer is made: a window on the card keeps the path of before.)
+    let on_card = crate::pagewin::on().then(|| window_card_for(len));
+    if let Some(None) = on_card
+        && let Some((buffer, paged)) = crate::pagewin::make(len)
+    {
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by tiles"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.window = true;
+        shadow.paged = Some(paged);
+        let shadow = Arc::new(shadow);
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    let (buffer, card) = match on_card.unwrap_or_else(|| window_card_for(len)) {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
