@@ -96,6 +96,49 @@ On a new install there are no pipelines yet: the game writes down every one it m
 results that compare fairly: **play once, warm up, then test.** The window says when there was nothing to build
 yet.
 
+## Saves
+
+Your saves are in `%LOCALAPPDATA%\longroad\data\7952987A` (paste `%LOCALAPPDATA%` into File Explorer's address
+bar). `data_dir` in `longroad.toml` puts them somewhere else, and so does `LONGROAD_HOME` (`<LONGROAD_HOME>\data`).
+`target\release\longroad.exe config` prints the folder in use. Every build in the launcher uses the same saves.
+
+```text
+7952987A\                                  the game's title id
+  saves\                                   your progress (needed)
+    0009000000000001\                      the player
+      00000000-0000-0000-0000-00007952987a\
+        Player~<16 hex digits>\            the game's save containers, each with a
+        SARC0000~<16 hex digits>\          numbered folder inside (v1, v3, v215 ...)
+        SARC0015~<16 hex digits>\
+        SettingsProfileSettings~<16 hex>\  the game's own settings (picture, controls, sound)
+  storage\                                 the game's local storage (cloudcache, cloudpers, settings)
+  temp\                                    temporary files and crash dumps, not part of a save
+```
+
+To back up a save, copy the whole `7952987A` folder while the game is closed.
+
+### Moving a save: the F1 menu
+
+- **EXPORT SAVE (TO SAVES IN THE GAME FOLDER)** writes `saves` and `storage` into one zip, in a `Saves` folder
+  beside the game's `game_scarlett_master.exe`. That zip is all someone else needs.
+- **IMPORT SAVE (PICK FROM SAVES)** lists what is in that `Saves` folder. The save you pick is put in place at the
+  next start, because the running game would write over it with its next autosave. Your current save is zipped
+  into `Saves` first (`backup before import <time>.zip`), and your own game settings are kept.
+- A zip you made yourself (Windows' *Compress to ZIP file*) imports too, whether it starts at the `7952987A`,
+  `saves`, `0009000000000001` or `00000000-...` folder, or at the containers. So does a folder with `saves` (and
+  `storage`) inside, put in `Saves` as it is, such as a copied `7952987A` folder.
+
+### From VIctory-NVIDIA and other VIctory forks
+
+longroad keeps saves the same way, so a VIctory save works as it is: the save longroad is tested with started
+in VIctory builds. Either way works:
+
+- If that build's F1 menu has **EXPORT SAVE**, use it. With the same game folder, the zip already shows in
+  longroad's **IMPORT SAVE** list.
+- Or by hand, with both games closed: copy `saves` and `storage` from VIctory's
+  `%LOCALAPPDATA%\victory\data\7952987A` (or `<VICTORY_HOME>\data\7952987A`; `victory.exe config` prints it) into
+  `%LOCALAPPDATA%\longroad\data\7952987A`. Back up longroad's own first if it has one.
+
 ## More settings
 
 `scripts\launch.ps1` lists every option. Any `LONGROAD_...` switch can be added with
