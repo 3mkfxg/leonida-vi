@@ -1375,7 +1375,7 @@ pub(super) fn lane_uniform(
                     let idx_ok = !*idxen || inst.read(Reg::V(*reg)).is_some_and(|a| same.contains(&a));
                     let off_ok = !*offen
                         || inst
-                            .read(Reg::V(*reg + u8::from(*idxen)))
+                            .read(Reg::V(*reg + u16::from(*idxen)))
                             .is_some_and(|a| same.contains(&a));
                     let soff_ok = match *soffset {
                         Operand::Scalar { code, .. } if code != NULL => {
@@ -1400,7 +1400,7 @@ pub(super) fn lane_uniform(
             let alike = ops.iter().enumerate().all(|(idx, op)| match *op {
                 Operand::Vector { reg, dwords } => {
                     // every dword of the operand the instruction reads (`reg..reg+dwords`)
-                    let end = reg.saturating_add(dwords);
+                    let end = reg.saturating_add(u16::from(dwords));
                     let read: Vec<Value> = inst
                         .reads
                         .iter()

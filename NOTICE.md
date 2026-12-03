@@ -15,7 +15,9 @@ written by others and remains theirs:
   yeedgrthfgv, 101Leafy, Manley.B and others.
 - VIctory-Nvidia-Linux, by dakisback2: the shader translator and the hardware ray tracing.
 - Darner, by trustno1-coder (TrustNo1/Darner 60c766d0): the texture park (`LONGROAD_TEX_PARK`, pool.rs and
-  resource/park.rs) and page buffers for windows (`LONGROAD_PAGE_WINDOWS`, pagewin.rs).
+  resource/park.rs) and page buffers for windows (`LONGROAD_PAGE_WINDOWS`, pagewin.rs); and (Darner
+  e6245bf5) the wave64 fold, two console lanes to a host lane (`LONGROAD_WAVE_FOLDED`, longroad-shader
+  fold.rs and oracle64.rs, docs\wave64-folded.md).
 - Pieces from Biskwit (VIctory-reloaded), KyleS98 (VIctory-Neo), tiadiff (VIctory-NVIDIA-LowStutter),
   Ranxanat0r, DexNom, Belobug, fxceless, skornuta, ubiquitarianism (mandy), tshadofr (Leila), eikkapine
   (VIctory AMD) and the other authors named in the source comments next to their work.

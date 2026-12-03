@@ -69,6 +69,11 @@ fn build() -> [u8; 32] {
             "LONGROAD_WAVE_DEEP_SKIPS",
             "LONGROAD_WAVE_OWN_BITS",
             "LONGROAD_WAVE_LOCAL",
+            // Console wave64 programs folded two lanes to a host lane (longroad-shader fold.rs,
+            // ported from Darner).
+            "LONGROAD_WAVE_FOLDED",
+            "LONGROAD_WAVE_FOLDED_ONLY",
+            "LONGROAD_WAVE_FOLDED_SKIP",
             "LONGROAD_F16_NEAREST",
             "LONGROAD_FILTER_3D",
             "LONGROAD_HELPER_OWN",
