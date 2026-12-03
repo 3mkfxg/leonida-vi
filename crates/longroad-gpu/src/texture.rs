@@ -203,9 +203,11 @@ fn direct_pair(written: i32, read: i32) -> bool {
 
 /// Whether the copy behind an aliased view goes from texture to texture where the host copies
 /// between the two formats ([`direct_pair`]), instead of through a buffer
-/// (`LONGROAD_ALIAS_DIRECT=1`; off by default: through the buffer, as before; `LONGROAD_AB` can
+/// (`LONGROAD_ALIAS_DIRECT=0`: through the buffer, as before; on by default; `LONGROAD_AB` can
 /// name it). One copy of each part instead of two, no buffer of the texture's size on the card
-/// for each view, and two changes of state fewer a copy.
+/// for each view, and two changes of state fewer a copy. By turns of 4 s in one run (ab-alias,
+/// 2026-12-03, RTX 5080, RT off): the frame 0.97 ms shorter (+-0.24, 43 cycles, lower
+/// in 30), ~66 aliased reads a frame.
 fn alias_direct() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_ALIAS_DIRECT.get() {
@@ -216,7 +218,7 @@ fn alias_direct() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("LONGROAD_ALIAS_DIRECT"))
+    *ON.get_or_init(|| crate::toggled!("LONGROAD_ALIAS_DIRECT"))
 }
 
 #[cfg(test)]
