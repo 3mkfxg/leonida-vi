@@ -1063,6 +1063,19 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), 
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 
+/// With `LONGROAD_TEX_PARK=1` (after TrustNo1/Darner 60c766d0,
+/// trustno1-coder, GPL-3.0): bytes of whole copies a pass lets be made for
+/// want of room at most (in a card hole, else parked in the PC's memory,
+/// `crate::pool::park_on`); past it the slot waits for the next pass.
+const PARK_PER_PASS: u64 = 512 << 20;
+
+/// Since the start, with `LONGROAD_TEX_PARK=1`: slots made on a full card
+/// (their copy in a card hole or the PC's memory) and their bytes; slots
+/// that waited a pass for [`PARK_PER_PASS`]; slots held as the park had no
+/// room either; slots that held the old copy of a texture the park moved
+/// until the new one's upload had run.
+pub(crate) static PARK_SLOTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 /// Whether a pass over the textures picked by index on a full card holds
 /// back the slots that need a new host copy (`LONGROAD_FULL_CARD_PASS=0`:
 /// no, as before: they stay due, each pass looks at the same ones again
@@ -3331,6 +3344,13 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        // `LONGROAD_TEX_PARK=1`: whether a new card block may be made
+        // (`crate::pool::park_card_room`); the bytes of whole copies let be
+        // made for want of room so far ([`PARK_PER_PASS`]).
+        let mut park_bytes = 0u64;
+        if crate::pool::park_on() {
+            crate::pool::park_card_room(room, memory);
+        }
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -3620,7 +3640,42 @@ impl State {
             if !room {
                 let has_its_texture = reupload_when_full()
                     && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
-                if !has_its_texture {
+                // `LONGROAD_TEX_PARK=1` (after Darner): not held. Its whole
+                // copy is made now, in a hole of the card's blocks or else
+                // in the PC's memory (`crate::pool::texture`), within a
+                // pass's bytes, while the park has room: so its slots show
+                // it, not the gray stand-in, for as long as the card is full
+                // (slots shaders pick by index were held for good there:
+                // nothing tells which of them are unused).
+                let parked = !has_its_texture
+                    && crate::pool::park_on()
+                    && rest(6, || {
+                        let len = match &held {
+                            Some(View::Placed(false, resource, desc)) => {
+                                crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc)).unwrap_or(1)
+                            }
+                            Some(View::Shader(object, _)) => crate::resource::texture_bytes(*object as This).unwrap_or(1),
+                            _ => 1,
+                        };
+                        if park_bytes >= PARK_PER_PASS {
+                            PARK_SLOTS[2].fetch_add(1, Ordering::Relaxed);
+                            false
+                        } else if !crate::pool::park_has_room(len) {
+                            PARK_SLOTS[3].fetch_add(1, Ordering::Relaxed);
+                            false
+                        } else {
+                            park_bytes += len;
+                            PARK_SLOTS[0].fetch_add(1, Ordering::Relaxed);
+                            PARK_SLOTS[1].fetch_add(len, Ordering::Relaxed);
+                            true
+                        }
+                    });
+                if !has_its_texture && !parked && crate::pool::park_on() && park_bytes >= PARK_PER_PASS {
+                    // Not held back for seconds: due again at the next pass,
+                    // which lets the next bytes be made.
+                    break;
+                }
+                if !has_its_texture && !parked {
                     refused += 1;
                     outcome(slot_outcome::HELD);
                     if full_card_pass() {
@@ -3636,7 +3691,7 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                let n = if has_its_texture { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 } else { 2 };
                 if n == 1 || n.is_multiple_of(500) {
                     tracing::info!(
                         so_far = n,
@@ -3656,7 +3711,28 @@ impl State {
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
             let sync_bake = sync.is_some();
-            let shows_other = !baking
+            // `LONGROAD_TEX_PARK=2` (after Darner): a slot made from this
+            // very record of a texture whose host copy was moved whole
+            // likewise: it holds the old copy and shows it until the new
+            // one's upload has run (made again by force then:
+            // `texture_slot_flip_moved`). Made at once, it would show the
+            // new copy's piece before its bytes were in: what the piece held
+            // before, another texture's.
+            let moved = !baking
+                && !sync_bake
+                && crate::pool::park_on()
+                && rest(1, || {
+                    (match &held {
+                        Some(View::Shader(object, _)) => crate::resource::park_moved(*object as This),
+                        Some(View::Placed(false, resource, desc)) => {
+                            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                            crate::resource::texture_at(address, resource).is_some_and(crate::resource::park_moved)
+                        }
+                        _ => false,
+                    }) && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle))
+                });
+            let shows_other = moved
+                || !baking
                 && !sync_bake
                 && crate::resource::held_only()
                 && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
@@ -3738,7 +3814,12 @@ impl State {
                     }
                     sync.publish.push((index, handle, key));
                 } else {
-                    if shows_other && let Some(handle) = heap.handle(index) {
+                    if moved && let Some(handle) = heap.handle(index) {
+                        // Its new copy was filled by another list: shown by
+                        // force once this one has run, which follows it.
+                        PARK_SLOTS[4].fetch_add(1, Ordering::Relaxed);
+                        shown(2, || host.texture_slot_flip_moved(list, index, handle));
+                    } else if shows_other && let Some(handle) = heap.handle(index) {
                         shown(2, || {
                             let _ = host.mirror(index, handle, true);
                         });
@@ -3814,7 +3895,10 @@ impl State {
                 }
                 sync.publish.push((index, handle, key));
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
+            if moved && let Some(handle) = heap.handle(index) {
+                PARK_SLOTS[4].fetch_add(1, Ordering::Relaxed);
+                shown(2, || host.texture_slot_flip_moved(list, index, handle));
+            } else if shows_other && let Some(handle) = heap.handle(index) {
                 shown(2, || host.texture_slot_flip(list, index, handle));
             }
             if late && let Some(handle) = heap.handle(index) {
@@ -3885,7 +3969,11 @@ impl State {
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
-                room = rest(6, || crate::resource::room(crate::host::host().and_then(|h| h.video_memory())));
+                let memory = rest(6, || crate::host::host().and_then(|h| h.video_memory()));
+                room = rest(6, || crate::resource::room(memory));
+                if crate::pool::park_on() {
+                    crate::pool::park_card_room(room, memory);
+                }
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);

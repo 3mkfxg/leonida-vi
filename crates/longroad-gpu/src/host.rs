@@ -1127,6 +1127,15 @@ fn create() -> anyhow::Result<Host> {
 }
 
 impl Host {
+    /// The card's own memory (`DXGI_ADAPTER_DESC::DedicatedVideoMemory`), in
+    /// bytes; `None` without an adapter of ours (WARP).
+    pub(crate) fn card_own_memory(&self) -> Option<u64> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: a plain query.
+        let desc = unsafe { adapter.GetDesc() }.ok()?;
+        Some(desc.DedicatedVideoMemory as u64)
+    }
+
     /// The driver's version, as the system counts it (0: not known).
     pub(crate) fn driver(&self) -> i64 {
         let adapter = self.adapter.as_ref();
@@ -10913,6 +10922,20 @@ impl Meter {
                         line as f64 * 100.0 / budget.max(1) as f64,
                         if weighed < line { "room" } else { "no room, new textures wait" }
                     );
+                }
+                if let Some(line) = crate::pool::park_line() {
+                    let p = crate::draw::PARK_SLOTS.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    tracing::info!(
+                        "{line}; slots made on a full card since the start: {} ({} MB), {} waited a pass for its bytes, {} held                          as the park had no room either, {} showed a moved copy's old one until its upload ran",
+                        p[0],
+                        p[1] >> 20,
+                        p[2],
+                        p[3],
+                        p[4]
+                    );
+                }
+                if let Some(line) = crate::resource::park::line() {
+                    tracing::info!("{line}");
                 }
                 if crate::switch::on("LONGROAD_SLOT_EVICT") {
                     let e = crate::resource::SLOT_EVICT.each_ref().map(|n| n.load(Ordering::Relaxed));

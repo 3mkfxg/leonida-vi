@@ -1676,6 +1676,70 @@ pub(crate) fn evictable_slots(
     )
 }
 
+/// How the slots of one host texture were used, for the texture park's
+/// moves (`crate::resource::park`, `LONGROAD_TEX_PARK=2`; ported from
+/// TrustNo1/Darner 60c766d0, trustno1-coder, GPL-3.0, without its shader
+/// marks).
+#[cfg(windows)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct SlotUse {
+    /// Slots that show it.
+    pub(crate) slots: u32,
+    /// A draw's table showed one of them after the cutoff.
+    pub(crate) used: bool,
+    /// One of them is picked by index by shaders (no table showed it), or
+    /// is no title slot (a list's dynamic one, a sampler heap's): whether it
+    /// was used is not known.
+    pub(crate) unknown: bool,
+}
+
+#[cfg(windows)]
+impl SlotUse {
+    /// What one slot's look adds: whether a table showed it after the
+    /// cutoff (`lately`), and whether it is a title slot a draw's table
+    /// shows (`tabled`).
+    pub(crate) fn add(&mut self, lately: bool, tabled: bool) {
+        self.slots += 1;
+        self.used |= lately;
+        if !tabled {
+            self.unknown = true;
+        }
+    }
+
+    /// Shown by slots, none of them used since the cutoff, as far as is known.
+    pub(crate) fn idle(&self) -> bool {
+        self.slots > 0 && !self.used && !self.unknown
+    }
+}
+
+/// For the texture park's moves (`crate::resource::park`): how the slots
+/// that show the host textures `raws` (raw pointers) were used after frame
+/// `cutoff`, by raw pointer. A texture no slot shows is not in it. Only
+/// looks: nothing is changed, and the slots keep what they show.
+#[cfg(windows)]
+pub(crate) fn slot_use(
+    raws: &std::collections::HashSet<usize>,
+    frame: u64,
+    cutoff: u64,
+) -> std::collections::HashMap<usize, SlotUse> {
+    let mut out: std::collections::HashMap<usize, SlotUse> = std::collections::HashMap::new();
+    if raws.is_empty() {
+        return out;
+    }
+    // (The heaps stay while the lock is held: `mirror`.)
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: a registered heap, live while the lock is held.
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+            continue;
+        };
+        for (raw, tabled, lately) in host.slots_used(raws, frame, cutoff) {
+            out.entry(raw).or_default().add(lately, tabled);
+        }
+    }
+    out
+}
+
 /// Puts the slots of title texture `resource` back to waiting for its host
 /// copy ([`evictable_slots`]): null now, made again when the texture is
 /// ([`make_waiting`]) or after the draw that reads them through a table.
