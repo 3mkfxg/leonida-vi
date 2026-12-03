@@ -72,6 +72,7 @@ fn build() -> [u8; 32] {
             "LONGROAD_F16_NEAREST",
             "LONGROAD_FILTER_3D",
             "LONGROAD_HELPER_OWN",
+            "LONGROAD_KILL_QUADS",
             "LONGROAD_FIRSTLANE_OWN",
             "LONGROAD_FIRST_HALF",
             "LONGROAD_STRICT_JOINS",

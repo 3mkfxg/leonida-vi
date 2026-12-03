@@ -570,7 +570,7 @@ fn translate(
 fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
     for p in programs {
         t.programs += 1;
-        match longroad_shader::spill::build(&p) {
+        match longroad_shader::spill::build(&p).map(|q| longroad_shader::emit::pixel_form(q, p.stage)) {
             Ok(program) => {
                 t.translated += 1;
                 t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
