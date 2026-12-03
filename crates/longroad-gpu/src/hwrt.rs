@@ -1789,6 +1789,20 @@ impl HwRtManager {
                     (r.dest_va >> 32) as u32,
                 ],
             );
+            // The timing run (`LONGROAD_GPU_TIMING`, with device-removed data on) stamps noted
+            // commands only: noted, our structure builds get their card time (as Darner's
+            // "hardware RT" rows do).
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| {
+                (if r.is_refit {
+                    "hardware RT: BLAS refit"
+                } else if r.is_rehydrate {
+                    "hardware RT: BLAS rehydrate"
+                } else {
+                    "hardware RT: BLAS build"
+                })
+                .to_owned()
+            });
 
             // SAFETY: open list, live resources kept on `list`, disjoint scratch slices.
             unsafe {
@@ -2613,6 +2627,8 @@ impl HwRtManager {
                 };
                 #[cfg(feature = "diagnostics")]
                 list.gpu_breadcrumb("hwrt_remap", "remap", [n, cap, src_bias]);
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| "hardware RT: instance remap".to_owned());
                 // SAFETY: open list, live buffers kept on list, state clobber flagged below.
                 unsafe {
                     list4.ResourceBarrier(&[uav_barrier.clone()]);
@@ -2684,6 +2700,8 @@ impl HwRtManager {
                 "tlas",
                 [inputs.NumDescs, b.dest_va as u32, (b.dest_va >> 32) as u32],
             );
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| "hardware RT: TLAS build".to_owned());
             // SAFETY: open list, live resources kept on list.
             unsafe {
                 list4.BuildRaytracingAccelerationStructure(
@@ -2887,6 +2905,8 @@ impl HwRtManager {
             };
             #[cfg(feature = "diagnostics")]
             list.gpu_breadcrumb("hwrt_postbuild", "pb", [info_type, bytes as u32, dest_va as u32]);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| "hardware RT: post-build info".to_owned());
             // SAFETY: open list, live buffers kept on list.
             unsafe {
                 list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[as_gpu_va]);
