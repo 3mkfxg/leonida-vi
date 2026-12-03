@@ -124,6 +124,22 @@ pub fn report_crashes() {
     }
 }
 
+/// Installs the unhandled-exception filter alone, for a helper process
+/// that runs no title code (the warm-up's): a crash that ends it is
+/// reported on its standard error (where in which module, the frames),
+/// and nothing else changes.
+pub fn report_unhandled_crashes() {
+    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system passes the exception being dispatched.
+        unsafe { report_unhandled(info) };
+        EXCEPTION_CONTINUE_SEARCH
+    }
+    // SAFETY: registers a filter that only reads the exception it is given.
+    unsafe {
+        SetUnhandledExceptionFilter(Some(filter));
+    }
+}
+
 /// What the vectored handler reports as it happens.
 const FATAL: [i32; 6] = [
     EXCEPTION_ACCESS_VIOLATION,

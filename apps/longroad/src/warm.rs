@@ -88,41 +88,65 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
+    // Ended a process, then made alone in a fresh one.
+    let made_alone = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..jobs.min(chunks.len()) {
             s.spawn(|| {
+                let each = |n: usize, ms: f64, there: bool| {
+                    if ms >= SLOW_MS {
+                        let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                    }
+                    let mut state = lock(&state);
+                    state.0.push(ms);
+                    state.1 += usize::from(!there);
+                    let count = state.0.len();
+                    if count.is_multiple_of(1000) {
+                        println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                    }
+                    drop(state);
+                    // One with no host pipeline was left out (a
+                    // pipeline the run's switches leave out, such as
+                    // `CS_RaytracingResolve` without the structure
+                    // builder) or refused: not done, so that a warm
+                    // with other switches still makes it.
+                    if there {
+                        let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                    }
+                };
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
                     while !rest.is_empty() {
-                        let (made, ended) = child(rest, |n, ms, there| {
-                            if ms >= SLOW_MS {
-                                let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
-                            }
-                            let mut state = lock(&state);
-                            state.0.push(ms);
-                            state.1 += usize::from(!there);
-                            let count = state.0.len();
-                            if count.is_multiple_of(1000) {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
-                            }
-                            drop(state);
-                            // One with no host pipeline was left out (a
-                            // pipeline the run's switches leave out, such as
-                            // `CS_RaytracingResolve` without the structure
-                            // builder) or refused: not done, so that a warm
-                            // with other switches still makes it.
-                            if there {
-                                let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
-                            }
-                        });
+                        let (made, ended) = child(rest, each);
                         rest = &rest[made.min(rest.len())..];
                         match (ended, rest.split_first()) {
-                            (Some(why), Some((&n, after))) => {
-                                // The one it was at.
-                                println!("pipeline {n} {}: {why}", keys[n]);
-                                let _ = writeln!(lock(&bad_out), "{} {fingerprint} {why}", keys[n]);
-                                lock(&state).2 += 1;
+                            (Some(first), Some((&n, after))) => {
+                                // The one it was at, tried once more alone in
+                                // a fresh process: AMD's compiler (RX 9070 XT)
+                                // crashed on pipelines whose shaders and state
+                                // it made elsewhere in the same warm-up
+                                // (2026-12-03), so a crash may not be the
+                                // pipeline's own.
                                 rest = after;
+                                println!("pipeline {n} {}: {}", keys[n], first.why);
+                                for frame in &first.frames {
+                                    println!("  {frame}");
+                                }
+                                let again = match child(&[n], each) {
+                                    (1, None) => None,
+                                    (_, ended) => Some(ended.map_or_else(|| "not made alone".to_owned(), |e| e.why)),
+                                };
+                                match again {
+                                    None => {
+                                        println!("pipeline {n} {}: made alone in a new process", keys[n]);
+                                        made_alone.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Some(why) => {
+                                        println!("pipeline {n} {}: alone, {why}; left out of the runs", keys[n]);
+                                        let _ = writeln!(lock(&bad_out), "{} {fingerprint} {why}", keys[n]);
+                                        lock(&state).2 += 1;
+                                    }
+                                }
                             }
                             _ => break,
                         }
@@ -131,11 +155,12 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             });
         }
     });
+    let made_alone = made_alone.into_inner();
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(
-        "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
+        "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process twice and are left out, {made_alone} were made alone after ending one); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
         times.len(),
         began.elapsed().as_secs_f64(),
         at(0.5),
@@ -238,8 +263,16 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How a process that did not finish its pipelines ended: the exit status
+/// (and, for a crash, where: `at amdxc64.dll+0x861b9f (read 0x8 ...)`), and
+/// its crash report's first frames.
+struct Ended {
+    why: String,
+    frames: Vec<String>,
+}
+
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<Ended>) {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
@@ -248,17 +281,33 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
             .args(["warm", "--these", &list.join(",")])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .creation_flags(IDLE_PRIORITY_CLASS)
             .spawn()
     });
     let Ok(mut process) = spawned else { return (these.len(), None) };
     let Some(out) = process.stdout.take() else { return (these.len(), None) };
+    let err = process.stderr.take();
     let process = Mutex::new(process);
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
+    let report = Mutex::new(Vec::<String>::new());
     let mut made = 0;
     std::thread::scope(|s| {
+        // Its standard error read as it comes (a full pipe would stop it):
+        // of it, only the crash report its filter prints is kept.
+        if let Some(err) = err {
+            s.spawn(|| {
+                let mut on = false;
+                for line in BufReader::new(err).lines().map_while(Result::ok) {
+                    on |= line.starts_with("Longroad: unhandled exception");
+                    let mut report = lock(&report);
+                    if on && report.len() < 7 && !line.starts_with("  r") {
+                        report.push(line);
+                    }
+                }
+            });
+        }
         s.spawn(|| {
             while !over.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(500));
@@ -287,12 +336,18 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     if well {
         return (these.len(), None);
     }
+    let mut report = report.into_inner().unwrap_or_else(|e| e.into_inner());
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
-        status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
+        let status = status.map_or_else(|e| e.to_string(), |s| format!("{s}"));
+        match report.first().and_then(|l| l.split_once(" at ")) {
+            Some((_, at)) => format!("{status} at {at}"),
+            None => status,
+        }
     };
-    (made, Some(why))
+    let frames = if report.is_empty() { report } else { report.split_off(1) };
+    (made, Some(Ended { why, frames }))
 }
 
 /// What such a process does.
@@ -300,8 +355,23 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = longroad_core::Config::load()?;
     longroad_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    // A driver compiler that crashes: where, for the warm-up to say.
+    longroad_loader::report_unhandled_crashes();
+    // DEBUG (to try the retry without an AMD card): `LONGROAD_WARM_CRASH=<n>` ends this
+    // process with an access violation as it starts pipeline n among others; `<n>,always`
+    // alone too.
+    let crash = std::env::var("LONGROAD_WARM_CRASH").ok().and_then(|v| {
+        let mut parts = v.split(',');
+        let n = parts.next()?.trim().parse::<usize>().ok()?;
+        Some((n, parts.next() == Some("always")))
+    });
+    let many = these.len() > 1;
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
+        if came.is_none() && crash.is_some_and(|(at, always)| at == n && (always || many)) {
+            // SAFETY: none; a store to the null page, the access violation wanted.
+            unsafe { std::ptr::write_volatile(std::ptr::without_provenance_mut::<u32>(8), 1) };
+        }
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
