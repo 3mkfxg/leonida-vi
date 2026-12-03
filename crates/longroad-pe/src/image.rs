@@ -442,10 +442,18 @@ mod tests {
     use super::*;
 
     /// The test binary itself is a real MSVC-linked PE32+ image.
+    /// Only on Windows builds: built for another host the test binary is that
+    /// host's own format (Linux: ELF, macOS: Mach-O), and `ImageInfo::parse`
+    /// says `Unknown file magic` before it can check anything. The four tests
+    /// below read their image through this, so they are gated with it — the
+    /// suite stays green on a Linux host build (`cargo test -p longroad-pe`)
+    /// and runs the same four in full on Windows.
+    #[cfg(windows)]
     fn own_image() -> Vec<u8> {
         std::fs::read(std::env::current_exe().unwrap()).unwrap()
     }
 
+    #[cfg(windows)]
     #[test]
     fn parses_own_test_binary() {
         let info = ImageInfo::parse(&own_image()).unwrap();
@@ -465,6 +473,7 @@ mod tests {
         assert!(info.tls.is_some());
     }
 
+    #[cfg(windows)]
     #[test]
     fn rva_to_file_offset_maps_entry_point() {
         let data = own_image();
@@ -473,6 +482,7 @@ mod tests {
         assert!(off < data.len());
     }
 
+    #[cfg(windows)]
     #[test]
     fn rva_to_file_offset_rejects_offsets_past_4_gib() {
         let mut info = ImageInfo::parse(&own_image()).unwrap();
@@ -484,15 +494,21 @@ mod tests {
         assert_eq!(info.rva_to_file_offset(rva), None);
     }
 
+    /// The two garbage checks run on every host; only the truncated-image check
+    /// needs a real PE, so that part is Windows-only.
     #[test]
     fn rejects_garbage_without_panicking() {
         assert!(ImageInfo::parse(b"").is_err());
         assert!(ImageInfo::parse(b"MZ not really").is_err());
-        let mut truncated = own_image();
-        truncated.truncate(0x200);
-        assert!(ImageInfo::parse(&truncated).is_err());
+        #[cfg(windows)]
+        {
+            let mut truncated = own_image();
+            truncated.truncate(0x200);
+            assert!(ImageInfo::parse(&truncated).is_err());
+        }
     }
 
+    #[cfg(windows)]
     #[test]
     fn rejects_iat_outside_image() {
         let mut data = own_image();
