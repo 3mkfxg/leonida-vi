@@ -431,10 +431,23 @@ $btnStop.Add_Click({
 # While the game runs: Play is off, and the status says so.
 $tick = New-Object Windows.Forms.Timer
 $tick.Interval = 1000
+$script:seenRunning = $null
 $tick.Add_Tick({
     $running = Get-Process $gameProcess -ErrorAction SilentlyContinue | Select-Object -First 1
     $btnPlay.Enabled = -not $running
-    $btnPlay.Text = if ($running) { 'Playing  ·  ' + ((Get-Date) - $running.StartTime).ToString('h\:mm\:ss') } else { 'Play' }
+    if ($running) {
+        # A game started with other rights (as administrator) does not show its start time
+        # to this launcher: then the time counts from when the launcher first saw it.
+        $since = try { $running.StartTime } catch { $null }
+        if (-not $since) {
+            if (-not $script:seenRunning) { $script:seenRunning = Get-Date }
+            $since = $script:seenRunning
+        }
+        $btnPlay.Text = 'Playing  ·  ' + ((Get-Date) - $since).ToString('h\:mm\:ss')
+    } else {
+        $script:seenRunning = $null
+        $btnPlay.Text = 'Play'
+    }
     $btnPlay.BackColor = if ($running) { $C.Hover } else { $C.Accent }
 })
 $tick.Start()
