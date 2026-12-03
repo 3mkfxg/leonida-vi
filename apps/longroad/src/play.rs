@@ -128,6 +128,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // ones it would mostly cost the PC's memory, the Lab's weakest figure for longroad (35+ GB
     // against Darner's 21, 2026-12-03)
     ("LONGROAD_TEX_PARK", "auto"),
+    // Windows in the PC's memory held tile by tile (ported from TrustNo1/Darner, whose page
+    // buffers are on by default there): only the 64 KiB tiles whose bytes are not all zeros
+    // take memory. Page-window batches 1-2 (2026-12-03): 0.2-1.1 GB less private memory and up
+    // to 1 GB less shared, fps the same or better; a card under tiled resources tier 2 keeps
+    // windows whole
+    ("LONGROAD_PAGE_WINDOWS", "1"),
 ];
 
 /// Path settings a start keeps from its surroundings; every other

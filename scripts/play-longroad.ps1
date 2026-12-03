@@ -274,6 +274,11 @@ $set.LONGROAD_WINDOWS_BAR_MB = '4096'; $set.LONGROAD_LAZY_BACKS = '1'; $set.LONG
 # 12 GB of their own (the game decides from the card), where the card runs out; on bigger ones it would mostly cost
 # the PC's memory, the Lab's weakest figure for longroad (35+ GB against Darner's 21, 2026-12-03).
 $set.LONGROAD_TEX_PARK = 'auto'
+# Windows in the PC's memory held tile by tile (ported from TrustNo1/Darner, whose page buffers are on by default):
+# only the 64 KiB tiles whose bytes are not all zeros take memory. Page-window batches 1-2 (2026-12-03): 0.2-1.1 GB
+# less private memory and up to 1 GB less shared, fps the same or better; a card under tiled resources tier 2 keeps
+# windows whole.
+$set.LONGROAD_PAGE_WINDOWS = '1'
 if ($vramGb -gt 12.5) {
     # Texture streaming for cards over 12 GB.
     $set.LONGROAD_TEXSPK_PASS_MS = '16'; $set.LONGROAD_TEXTURE_CATCHUP = '1'; $set.LONGROAD_TEXTURE_STAGE_MS = '24'
