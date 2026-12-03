@@ -267,6 +267,13 @@ $set.LONGROAD_SLOT_EVICT = '1'
 # recordings take a host list only when a recording begins, with at most 192 kept idle: 2.3-2.8 GB less of the PC's
 # memory, the same speed, and on a full card no more of its memory (batches 4-6, 2026-12-02).
 $set.LONGROAD_WINDOWS_BAR_MB = '4096'; $set.LONGROAD_LAZY_BACKS = '1'; $set.LONGROAD_LIST_POOL_MOST = '192'
+# Texture park with moves (ported from TrustNo1/Darner): on a full card a texture that would wait (gray, black before)
+# is made whole in the PC's memory, idle copies move there and used ones come back. It acts only when the card is
+# full. Park batch 1 (2026-12-03, a 16 GB card with 2.5 GB held): 0 textures held back instead of ~42,000 per 5 s,
+# average fps -6 %, 1% lows the same, VRAM -0.7 GB, 1.5-2 GB more of the PC's memory. `auto`: only on cards with at most
+# 12 GB of their own (the game decides from the card), where the card runs out; on bigger ones it would mostly cost
+# the PC's memory, the Lab's weakest figure for longroad (35+ GB against Darner's 21, 2026-12-03).
+$set.LONGROAD_TEX_PARK = 'auto'
 if ($vramGb -gt 12.5) {
     # Texture streaming for cards over 12 GB.
     $set.LONGROAD_TEXSPK_PASS_MS = '16'; $set.LONGROAD_TEXTURE_CATCHUP = '1'; $set.LONGROAD_TEXTURE_STAGE_MS = '24'

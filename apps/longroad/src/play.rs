@@ -120,6 +120,14 @@ const SETTINGS: &[(&str, &str)] = &[
     ("LONGROAD_WINDOWS_BAR_MB", "4096"),
     ("LONGROAD_LAZY_BACKS", "1"),
     ("LONGROAD_LIST_POOL_MOST", "192"),
+    // Texture park with moves (ported from TrustNo1/Darner): on a full card a texture that
+    // would wait is made whole in the PC's memory, idle copies move there and used ones come
+    // back; nothing happens while the card has room (park batch 1, 2026-12-03: 0 textures held
+    // back instead of ~42,000 per 5 s, average fps -6 %, 1.5-2 GB more of the PC's memory).
+    // `auto`: only on cards with at most 12 GB of their own, where the card runs out; on bigger
+    // ones it would mostly cost the PC's memory, the Lab's weakest figure for longroad (35+ GB
+    // against Darner's 21, 2026-12-03)
+    ("LONGROAD_TEX_PARK", "auto"),
 ];
 
 /// Path settings a start keeps from its surroundings; every other
