@@ -53,6 +53,26 @@ cargo build --locked --release -p longroad --features mimalloc
 
 ---
 
+## Performance & Test System
+
+All builds, DLSS/Multi-Frame Generation modes, and F4 trainer features were tested on the following PC:
+
+- **CPU:** AMD Ryzen 7 7800X3D (8-Core)
+- **GPU:** NVIDIA GeForce RTX 5060 Ti (16 GB VRAM)
+- **RAM:** 32 GB (31 GB usable)
+- **OS:** Microsoft Windows 11 Pro
+
+### Observed Frame Rates (1440p)
+- **Base / DLSS Upscaled:** ~25–30 FPS average
+- **With DLSS + 2x Frame Generation:** ~57 FPS average (`28.5` base -> `57.0` FG)
+- **With DLSS Performance + Multi-Frame Generation (`5x` / `6x`):** 60–130+ FPS perceived output depending on scene density and frame cap
+
+> [!IMPORTANT]
+> ### Let the "Warming up" Window Finish First
+> On your first launch (or after a new build / GPU driver update), the **Warming up** window translates **25,774** game shaders and pre-builds **89,136** GPU pipelines. **This takes around 5–6 minutes — let it finish before playing.** Doing this upfront eliminates in-game shader compilation stutters and freezes. Progress is saved automatically if you stop it early, and subsequent launches skip straight into the game.
+
+---
+
 ## Credits
 - [`Lesloo/longroad`](https://github.com/Lesloo/longroad) — Core Xbox Scarlett HLE, `d3d12_xs` host, shader recompiler, and launcher foundation
 - [`modpapi/scripthook-vi`](https://github.com/modpapi/scripthook-vi) — Build `1.0.2.1` native database (`natives_full.hpp`, `weapons.tsv`, `vehicles.tsv`)
