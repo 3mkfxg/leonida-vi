@@ -34,8 +34,8 @@ $F = @{ Title = New-Font 22 'Bold' 'Segoe UI'; Sub = New-Font 9.5; Caption = New
         Card = New-Font 11 'Bold'; Small = New-Font 8.5; Play = New-Font 13 'Bold'; Mono = New-Font 9 'Regular' 'Consolas' }
 
 # ---- Saved choices -----------------------------------------------------------------------------------------------
-$prefs = [ordered]@{ build = ''; rt = $true; output = '1440'; dlss = 'Auto'; framegen = $false; fps = 30; warm = $false
-                     diag = $false; lab = $false; quit = 0; showLog = $false }
+$prefs = [ordered]@{ build = ''; rt = $false; output = '1440'; dlss = 'Performance'; fgMode = '5x'; fps = 120; warm = $true
+                     diag = $false; lab = $false; quit = 0; showLog = $false; cheats = $true; lowRam = $false }
 if (Test-Path $prefsFile) {
     try { $saved = Get-Content $prefsFile -Raw | ConvertFrom-Json; foreach ($p in $saved.PSObject.Properties) { $prefs[$p.Name] = $p.Value } } catch {}
 }
@@ -246,14 +246,20 @@ $optRt.Enabled = $gpu.Rt
 $optOutput = Add-Combo @('1440', '4K') "$($prefs.output)" ($col2 + 110) $y 120
 $tt.SetToolTip($optOutput, "The picture's final size (the game window), not the size the scene is drawn at.`nWith DLSS the scene is drawn smaller and upscaled to it: Quality = 2/3 (1440: from 1707x960; 4K: from 2560x1440).`nDLSS off: at 1440 the scene is drawn at 2560x1440 itself; at 4K the game's own upscaler makes it, as on the console.")
 $y += 30
-$optFg = Add-Check 'Frame generation' 24 $y ([bool]$prefs.framegen) 'DLSS frame generation (RTX 40 and 50). Elsewhere: AMD FSR 3 with the Series S profile.'
+[void](Add-Label 'Frame Gen' 24 ($y + 3) $F.Body $C.Dim)
+$fgInit = if ($prefs.Contains('fgMode') -and $prefs.fgMode) { "$($prefs.fgMode)" } elseif ($prefs.framegen) { '2x' } else { 'Off' }
+$optFgMode = Add-Combo @('Off', '2x', '3x', '4x', '5x', '6x') $fgInit 134 $y 120
+$tt.SetToolTip($optFgMode, 'DLSS Multi-Frame Generation (2x to 6x on RTX 40/50).')
 [void](Add-Label 'DLSS' $col2 ($y + 3) $F.Body $C.Dim)
 $optDlss = Add-Combo @('Auto', 'Quality', 'Balanced', 'Performance', 'DLAA', 'Off') "$($prefs.dlss)" ($col2 + 110) $y 120
 $tt.SetToolTip($optDlss, "NVIDIA's upscaler: the scene drawn at Quality 2/3, Balanced 0.58, Performance 1/2 of the resolution; DLAA at the full resolution.`nAuto: Quality on NVIDIA cards with DLSS files, the game's own upscaler elsewhere. Off: the game's own.")
 $y += 30
 $optWarm = Add-Check 'Warm up first' 24 $y ([bool]$prefs.warm) 'Every shader and the loading pipelines made before the game starts, in a window with its progress.'
 [void](Add-Label 'Frame cap (fps)' $col2 ($y + 3) $F.Body $C.Dim)
-$optFps = Add-Number ([int]$prefs.fps) 10 240 ($col2 + 110) $y
+$optFps = Add-Number ([int]$prefs.fps) 10 1000 ($col2 + 110) $y
+$y += 30
+$optCheats = Add-Check 'Cheats (F4 menu)' 24 $y ([bool]$prefs.cheats) 'In-game F4 trainer menu: Supercars, Vehicle Repair/Flip/Boost, Weapons, God Mode, Wanted, Time, Weather, Teleports.'
+$optLowRam = Add-Check 'Low RAM (Series S)' $col2 $y ([bool]$prefs.lowRam) 'Uses the lighter Xbox Series S profile (~6 GB less RAM, lower render resolution).'
 $y += 30
 $optDiag = Add-Check 'Record performance' 24 $y ([bool]$prefs.diag) 'The diagnostics build: a little slower; its log records the frame pacing.'
 [void](Add-Label 'Quit after (min)' $col2 ($y + 3) $F.Body $C.Dim)
@@ -283,8 +289,8 @@ function Update-F1Note($b) {
     $script:f1Note.Text = if ($parts) { "!  Saved in the game's F1 menu, and used instead of the choices above: $($parts -join ', '). Change them with F1 in the game." } else { '' }
 }
 Update-F1Note $script:selected
-$optLab.Add_CheckedChanged({ $optOutput.Enabled = -not $optLab.Checked; $optFg.Enabled = -not $optLab.Checked })
-$optOutput.Enabled = -not $optLab.Checked; $optFg.Enabled = -not $optLab.Checked
+$optLab.Add_CheckedChanged({ $optOutput.Enabled = -not $optLab.Checked; $optFgMode.Enabled = -not $optLab.Checked })
+$optOutput.Enabled = -not $optLab.Checked; $optFgMode.Enabled = -not $optLab.Checked
 
 # ---- Buttons -------------------------------------------------------------------------------------------------------
 function Add-Button([string]$text, [int]$x, [int]$yy, [int]$w, [int]$h, [bool]$primary = $false) {
@@ -316,7 +322,8 @@ $form.ClientSize = New-Object Drawing.Size($W, $y)
 # ---- What a start needs ------------------------------------------------------------------------------------------
 function Read-Options {
     $prefs.rt = $optRt.Checked; $prefs.output = "$($optOutput.SelectedItem)"; $prefs.dlss = "$($optDlss.SelectedItem)"
-    $prefs.framegen = $optFg.Checked; $prefs.fps = [int]$optFps.Value; $prefs.warm = $optWarm.Checked
+    $prefs.fgMode = "$($optFgMode.SelectedItem)"; $prefs.fps = [int]$optFps.Value; $prefs.warm = $optWarm.Checked
+    $prefs.cheats = $optCheats.Checked; $prefs.lowRam = $optLowRam.Checked
     $prefs.diag = $optDiag.Checked; $prefs.lab = $optLab.Checked; $prefs.quit = [int]$optQuit.Value; $prefs.showLog = $optLog.Checked
     Save-Prefs
 }
@@ -324,9 +331,10 @@ function Read-Options {
 function Get-PlayArgs {
     $a = @()
     if (-not $optRt.Checked) { $a += '-NoRt' }
+    if ($optLowRam.Checked) { $a += @('-Console', 'SeriesS') }
     if ($optLab.Checked) { $a += '-Lab' } else {
         $a += @('-Output', "$($optOutput.SelectedItem)")
-        if ($optFg.Checked) { $a += '-FrameGen' }
+        if ("$($optFgMode.SelectedItem)" -ne 'Off') { $a += '-FrameGen' }
     }
     if ("$($optDlss.SelectedItem)" -ne 'Auto') { $a += @('-Dlss', "$($optDlss.SelectedItem)") }
     $a += @('-Fps', "$([int]$optFps.Value)")
@@ -336,6 +344,9 @@ function Get-PlayArgs {
 # The environment a start of build $b gets: the shared config, a cache of its own, NVIDIA's/AMD's files.
 function Set-StartEnvironment($b) {
     Get-ChildItem env: | Where-Object Name -like 'LONGROAD_*' | ForEach-Object { Remove-Item "env:$($_.Name)" }
+    $env:LEONIDA_GAME_ACTIONS = if ($optCheats.Checked) { '1' } else { '0' }
+    $fgSel = "$($optFgMode.SelectedItem)".TrimEnd('x')
+    if ($fgSel -match '^\d+$') { $env:LONGROAD_FRAMEGEN_X = $fgSel } else { Remove-Item env:LONGROAD_FRAMEGEN_X -ErrorAction SilentlyContinue }
     if (Test-Path $config) { $env:LONGROAD_CONFIG = $config }
     $base = Get-ConfigPath 'cache_dir'
     if (-not $base) { $base = Join-Path $lrHome 'cache' }

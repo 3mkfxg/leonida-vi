@@ -105,22 +105,159 @@ pub(super) fn enabled(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| v == "1")
 }
 
+struct SavedWindow {
+    hwnd: usize,
+    style: i32,
+    ex_style: i32,
+    placement: wm::WINDOWPLACEMENT,
+}
+
+static FULLSCREEN_SAVED: Mutex<Option<SavedWindow>> = Mutex::new(None);
+
+fn monitor_bounds(hwnd: HWND) -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::Graphics::Gdi as gdi;
+    if let Some((w, h)) = std::env::var("LONGROAD_FULLSCREEN_RES")
+        .ok()
+        .as_deref()
+        .and_then(parse_window_limit)
+    {
+        return (0, 0, w, h);
+    }
+    // SAFETY: valid HWND and zero-initialized MONITORINFO with cbSize set.
+    unsafe {
+        let monitor = gdi::MonitorFromWindow(hwnd, gdi::MONITOR_DEFAULTTONEAREST);
+        let mut info = gdi::MONITORINFO {
+            cbSize: std::mem::size_of::<gdi::MONITORINFO>() as u32,
+            ..std::mem::zeroed()
+        };
+        if !monitor.is_null() && gdi::GetMonitorInfoW(monitor, &mut info) != 0 {
+            let r = info.rcMonitor;
+            return (r.left, r.top, r.right - r.left, r.bottom - r.top);
+        }
+        (
+            0,
+            0,
+            wm::GetSystemMetrics(wm::SM_CXSCREEN),
+            wm::GetSystemMetrics(wm::SM_CYSCREEN),
+        )
+    }
+}
+
+fn apply_fullscreen(hwnd: HWND) {
+    // SAFETY: this thread owns the top-level window.
+    unsafe {
+        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE);
+        let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE);
+        let mut placement = wm::WINDOWPLACEMENT {
+            length: std::mem::size_of::<wm::WINDOWPLACEMENT>() as u32,
+            ..std::mem::zeroed()
+        };
+        if wm::GetWindowPlacement(hwnd, &mut placement) != 0 {
+            let mut saved = FULLSCREEN_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+            if saved.as_ref().is_none_or(|s| s.hwnd != hwnd as usize) {
+                *saved = Some(SavedWindow {
+                    hwnd: hwnd as usize,
+                    style,
+                    ex_style: ex,
+                    placement,
+                });
+            }
+        }
+        let (x, y, width, height) = monitor_bounds(hwnd);
+        wm::SetWindowLongW(
+            hwnd,
+            wm::GWL_STYLE,
+            (((style as u32) & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32,
+        );
+        wm::SetWindowLongW(
+            hwnd,
+            wm::GWL_EXSTYLE,
+            ((ex as u32)
+                & !(wm::WS_EX_CLIENTEDGE
+                    | wm::WS_EX_WINDOWEDGE
+                    | wm::WS_EX_DLGMODALFRAME
+                    | wm::WS_EX_STATICEDGE)) as i32,
+        );
+        wm::SetWindowPos(
+            hwnd,
+            wm::HWND_TOP,
+            x,
+            y,
+            width,
+            height,
+            wm::SWP_FRAMECHANGED | wm::SWP_NOOWNERZORDER | wm::SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn toggle_fullscreen(hwnd: HWND) {
+    // SAFETY: runs on the window thread for a top-level window.
+    unsafe {
+        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+        if (style & wm::WS_POPUP) == 0 {
+            apply_fullscreen(hwnd);
+            return;
+        }
+        let saved = {
+            let mut guard = FULLSCREEN_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|s| s.hwnd == hwnd as usize) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(prev) = saved {
+            wm::SetWindowLongW(hwnd, wm::GWL_STYLE, prev.style);
+            wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, prev.ex_style);
+            wm::SetWindowPlacement(hwnd, &prev.placement);
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                wm::SWP_NOMOVE
+                    | wm::SWP_NOSIZE
+                    | wm::SWP_NOZORDER
+                    | wm::SWP_NOOWNERZORDER
+                    | wm::SWP_FRAMECHANGED,
+            );
+        } else {
+            let (mx, my, mw, mh) = monitor_bounds(hwnd);
+            let mut rect = windows_sys::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 1280,
+                bottom: 720,
+            };
+            let new_style = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE;
+            wm::AdjustWindowRect(&mut rect, new_style, 0);
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            let x = mx + ((mw - w) / 2).max(0);
+            let y = my + ((mh - h) / 2).max(0);
+            wm::SetWindowLongW(hwnd, wm::GWL_STYLE, new_style as i32);
+            wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, 0);
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                w,
+                h,
+                wm::SWP_NOZORDER | wm::SWP_NOOWNERZORDER | wm::SWP_FRAMECHANGED,
+            );
+        }
+        capture_mouse(hwnd, true);
+    }
+}
+
 fn fullscreen(hwnd: HWND) {
     if !enabled("LONGROAD_FULLSCREEN") {
         return;
     }
-    // SAFETY: this thread owns the newly created top-level window.
-    unsafe {
-        let (width, height) = std::env::var("LONGROAD_FULLSCREEN_RES")
-            .ok().as_deref().and_then(parse_window_limit)
-            .unwrap_or_else(|| (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN)));
-        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
-        let ex = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
-        wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP) as i32);
-        wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex & !(wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE)) as i32);
-        wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, width, height,
-            wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
-    }
+    apply_fullscreen(hwnd);
 }
 
 fn english_input() {
@@ -363,8 +500,22 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse as kb;
     if message == wm::WM_SETFOCUS {
         english_input();
+    }
+    if message == wm::WM_KEYDOWN && wparam == kb::VK_F11 as usize && (lparam & (1 << 30)) == 0 {
+        // SAFETY: checking whether this is a top-level window before toggling.
+        if unsafe { wm::GetParent(hwnd).is_null() } {
+            toggle_fullscreen(hwnd);
+            return 0;
+        }
+    }
+    if message == wm::WM_NCDESTROY {
+        let mut guard = FULLSCREEN_SAVED.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|s| s.hwnd == hwnd as usize) {
+            *guard = None;
+        }
     }
     match message {
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => capture_mouse(hwnd, false),

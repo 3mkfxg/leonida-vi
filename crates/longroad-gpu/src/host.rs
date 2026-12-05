@@ -4586,6 +4586,7 @@ mod menu;
 mod panel;
 mod place;
 mod send;
+mod trainer;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -10628,6 +10629,8 @@ struct Presenter {
     notice: panel::Notice,
     /// The F1 settings menu.
     menu: menu::Menu,
+    /// The F4 trainer/cheat menu.
+    trainer: trainer::Overlay,
     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
     /// ResizeBuffers, which may not change them.
     tearing: bool,
@@ -11351,6 +11354,7 @@ impl Host {
                     if p.format != format {
                         p.composer = None;
                     }
+                    leonida_menu::set_height(height);
                     (p.width, p.height, p.format) = (width, height, format);
                     tracing::info!(
                         width,
@@ -11513,9 +11517,13 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
+            let trainer_work = leonida_menu::work();
             p.panel.draw(self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
             p.menu.draw(self, copy, &back, (width, height), format);
+            if trainer_work & leonida_menu::DRAW != 0 {
+                p.trainer.draw(self, copy, &back, (width, height), format);
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -11693,6 +11701,7 @@ impl Host {
                 panel: panel::Panel::new(),
                 notice: panel::Notice::new(),
                 menu: menu::Menu::new(),
+                trainer: trainer::Overlay::new(height),
                 tearing,
                 presents_tearing: tearing,
                 present_refused: false,

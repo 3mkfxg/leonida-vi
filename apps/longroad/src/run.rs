@@ -329,6 +329,9 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { longroad_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        crate::player::install(image.base(), size);
+        // SAFETY: the image stays mapped, and nothing of it has run yet.
+        unsafe { crate::game_actions::install(image.base(), image.info()) };
     }
     // The frame rate (LONGROAD_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (longroad-gpu), and the title is given

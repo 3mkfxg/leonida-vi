@@ -4,9 +4,13 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+#[cfg(windows)]
+mod game_actions;
 mod inspect;
 #[cfg(windows)]
 mod play;
+#[cfg(windows)]
+mod player;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;

@@ -25,6 +25,14 @@
 mod console_insn;
 mod crash;
 pub mod frame_rate;
+#[cfg(windows)]
+pub mod cheat_hooks;
+#[cfg(windows)]
+pub mod game_actions;
+#[cfg(windows)]
+pub mod natives;
+#[cfg(windows)]
+pub mod vipatch;
 // LONGROAD_RENDER_SCALE / LONGROAD_OWN_UPSCALER / LONGROAD_NO_WATCHDOG title
 // patches (from trustno1-coder/VIctory-NVIDIA's history, via Ranxanat0r's fork).
 #[cfg(windows)]

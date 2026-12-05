@@ -22,6 +22,7 @@ longroad-shader = { path = "crates/longroad-shader" }
 longroad-formats = { path = "crates/longroad-formats" }
 longroad-pipeline = { path = "crates/longroad-pipeline" }
 longroad-game = { path = "crates/longroad-game" }
+leonida-menu = { path = "crates/leonida-menu" }
 
 # External crates
 anyhow = "1.0.104"

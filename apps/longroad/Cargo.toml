@@ -15,6 +15,7 @@ longroad-hle.workspace = true
 longroad-shader = { workspace = true, features = ["host"] }
 longroad-game.workspace = true
 longroad-formats.workspace = true
+leonida-menu.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
